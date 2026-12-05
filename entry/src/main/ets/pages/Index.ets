@@ -9,6 +9,9 @@ import { ApiServer } from '../common/ApiServer';
 import { ExecResult, ProcessItem } from '../common/Broker';
 import { Gateway } from '../common/Gateway';
 import { LocalHdc } from '../common/LocalHdc';
+import { BackgroundHost } from '../common/BackgroundHost';
+import { BackgroundStatus } from '../common/BackgroundSpec';
+import { InstallProgress, WorkerManifest } from '../common/WorkerInstaller';
 import { display } from '@kit.ArkUI';
 
 interface FileItem {
@@ -128,7 +131,7 @@ function applyThemeColors(bgIdx: number, accIdx: number): void {
 @Component
 struct Index {
   @State curTab: number = 0;
-  /** 「功能」页内的子页选择：0 屏幕 / 1 进程 / 2 文件 / 3 应用 / 4 解锁 / 5 诊断 / 6 终端 */
+  /** 「功能」页内的子页选择：0 屏幕 / 1 进程 / 2 文件 / 3 应用 / 4 解锁 / 5 诊断 / 6 终端 / 7 后台 */
   @State funcSel: number = 0;
   /** 功能页侧栏宽度：按窗口宽度自适应（手机窄、平板宽），旋转/分屏时同步变化 */
   @State sideW: number = 132;
@@ -229,6 +232,19 @@ struct Index {
 
   private api: ApiServer = new ApiServer();
 
+  // ---- 后台常驻页 ----
+  @State bgStatus: BackgroundStatus = new BackgroundStatus();
+  @State bgOnline: boolean = false;
+  @State bgBusy: boolean = false;
+  @State bgMsg: string = '';
+  @State bgPercent: number = 0;
+  @State bgDetail: string = '';
+  @State bgManifest: string = '';
+  @State bgSeconds: string = '0';
+  @State bgLog: string = '';
+  @State bgLogOpen: boolean = false;
+  private bgHost: BackgroundHost | null = null;
+
   aboutToAppear(): void {
     this.api.setLogger((m: string) => {
       this.log(m);
@@ -251,6 +267,158 @@ struct Index {
     this.restoreUnlock();
     this.loadVer();
     this.checkBroker();
+    this.initBackground();
+  }
+
+  // ---------- 后台常驻 ----------
+
+  private initBackground(): void {
+    try {
+      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      this.bgHost = new BackgroundHost(ctx);
+      this.refreshBackground();
+      this.loadBgManifest();
+    } catch (e) {
+      this.bgMsg = '后台模块初始化失败：' + e;
+    }
+  }
+
+  /** 读心跳 + 读清单：心跳决定「在线」与否，清单决定能不能启动 */
+  private refreshBackground(): void {
+    const host: BackgroundHost | null = this.bgHost;
+    if (host === null) {
+      return;
+    }
+    this.bgStatus = host.status();
+    this.bgOnline = host.online();
+  }
+
+  private loadBgManifest(): void {
+    const host: BackgroundHost | null = this.bgHost;
+    if (host === null) {
+      return;
+    }
+    host.manifest().then((m: WorkerManifest) => {
+      this.bgManifest = 'entry_test · ' + Math.round(m.size / 1024) + ' KB · ' + m.sha256.substring(0, 12);
+    }).catch((e: Error) => {
+      // 清单缺失是最常见的「忘了打包 worker」，说清楚怎么补
+      this.bgManifest = '未内嵌工作模块（' + e.message + '）';
+    });
+  }
+
+  private onInstallProgress(p: InstallProgress): void {
+    this.bgPercent = p.percent;
+    this.bgDetail = p.detail;
+  }
+
+  /** 只装模块，不启动：先用它确认「装得上」，再点激活 */
+  private async doBgInstall(): Promise<void> {
+    const host: BackgroundHost | null = this.bgHost;
+    if (host === null || this.bgBusy) {
+      return;
+    }
+    this.bgBusy = true;
+    this.bgMsg = '安装工作模块…';
+    this.bgPercent = 0;
+    this.bgDetail = '';
+    try {
+      const didInstall: boolean = await host.installOnly((p: InstallProgress) => {
+        this.onInstallProgress(p);
+      });
+      this.bgMsg = didInstall ? '工作模块已安装' : '工作模块已是当前版本';
+      this.bgDetail = '';
+      this.bgPercent = 100;
+    } catch (e) {
+      this.bgMsg = '安装失败：' + (e as Error).message;
+      this.bgDetail = '';
+    }
+    this.bgBusy = false;
+  }
+
+  /**
+   * 一键激活。注意：设备侧会在两秒后 force-stop 本应用，
+   * 所以这里拿到回执就立刻把界面切成「即将关闭」，不做任何轮询。
+   */
+  private async doBgActivate(): Promise<void> {
+    const host: BackgroundHost | null = this.bgHost;
+    if (host === null || this.bgBusy) {
+      return;
+    }
+    if (!this.apiOn) {
+      this.bgMsg = '先到「接口」页打开 HTTP 网关开关 —— 后台会话托管的正是它';
+      return;
+    }
+    this.bgBusy = true;
+    this.bgMsg = '准备后台会话…';
+    this.bgPercent = 0;
+    this.bgDetail = '';
+    try {
+      const secs: number = Number.parseInt(this.bgSeconds) || 0;
+      await host.activate(secs, (p: InstallProgress) => {
+        this.onInstallProgress(p);
+      });
+      this.bgMsg = '已调度。本界面将在约 2 秒后被结束，接口转为后台托管';
+      this.bgDetail = '';
+      this.bgPercent = 100;
+    } catch (e) {
+      this.bgMsg = '激活失败：' + (e as Error).message;
+      this.bgDetail = '';
+      this.bgBusy = false;
+    }
+  }
+
+  private async doBgStop(): Promise<void> {
+    const host: BackgroundHost | null = this.bgHost;
+    if (host === null || this.bgBusy) {
+      return;
+    }
+    this.bgBusy = true;
+    this.bgMsg = '正在停止后台会话…';
+    try {
+      await host.stop();
+      this.refreshBackground();
+      this.bgMsg = this.bgOnline ? '仍有进程在响应，可再点一次停止' : '后台会话已停止';
+    } catch (e) {
+      this.bgMsg = '停止失败：' + (e as Error).message;
+    }
+    this.bgBusy = false;
+  }
+
+  private async doBgLog(): Promise<void> {
+    const host: BackgroundHost | null = this.bgHost;
+    if (host === null) {
+      return;
+    }
+    this.bgLogOpen = true;
+    if (this.bgLog.length > 0) {
+      this.bgLog = '';
+      return;
+    }
+    this.bgLog = '读取中…';
+    try {
+      const t: string = await host.workerLog(40);
+      this.bgLog = t.length > 0 ? t : '（日志为空，可能从未启动过，或已被清理）';
+    } catch (e) {
+      this.bgLog = '读日志失败：' + (e as Error).message;
+    }
+  }
+
+  private bgAgeText(): string {
+    const st: BackgroundStatus = this.bgStatus;
+    if (st.heartbeatAt <= 0) {
+      return '无心跳记录';
+    }
+    const age: number = Math.floor((Date.now() - st.heartbeatAt) / 1000);
+    if (age < 0) {
+      return '时钟异常';
+    }
+    if (age < 60) {
+      return age + ' 秒前';
+    }
+    if (age < 3600) {
+      return Math.floor(age / 60) + ' 分钟前';
+    }
+    return Math.floor(age / 3600) + ' 小时前';
   }
 
   /** 版本号从包管理器读，避免硬编码在界面里和 app.json5 对不上（上一版就停在 1.2.0） */
@@ -1486,6 +1654,7 @@ struct Index {
             this.FuncSideItem(4, '解锁')
             this.FuncSideItem(5, '诊断')
             this.FuncSideItem(6, '终端')
+            this.FuncSideItem(7, '后台')
           }
           .width('100%')
           .padding({ bottom: 12 })
@@ -1516,6 +1685,8 @@ struct Index {
           this.UnlockTab()
         } else if (this.funcSel === 5) {
           this.DiagTab()
+        } else if (this.funcSel === 7) {
+          this.BackgroundTab()
         } else {
           this.TermTab()
         }
@@ -2626,6 +2797,131 @@ struct Index {
     .alignItems(HorizontalAlign.Start)
     .width('100%')
     .padding({ top: 4, bottom: 4 })
+  }
+
+  @Builder BackgroundTab() {
+    Scroll() {
+      Column({ space: 12 }) {
+        this.SectionTitle('后台常驻', '无界面工作模块托管本机 HTTP 网关，界面被杀后接口仍可用')
+
+        // ---- 状态卡 ----
+        Column({ space: 8 }) {
+          Row({ space: 8 }) {
+            Text(this.bgOnline ? '在线' : '离线')
+              .fontSize(fsz(13))
+              .fontWeight(FontWeight.Bold)
+              .fontColor(this.bgOnline ? OKC : MUTED)
+            Text(this.bgStatus.state)
+              .fontSize(fsz(11))
+              .fontColor(MUTED)
+            Blank()
+            Text(this.bgAgeText())
+              .fontSize(fsz(11))
+              .fontColor(MUTED)
+          }
+          .width('100%')
+
+          Text('端口 ' + (this.bgStatus.port > 0 ? '' + this.bgStatus.port : '—')
+            + ' · 已服务 ' + this.bgStatus.servedCount + ' 次'
+            + ' · 通道 ' + this.bgStatus.channel)
+            .fontSize(fsz(11)).fontColor(MUTED).width('100%')
+
+          Text(this.bgStatus.message.length > 0 ? this.bgStatus.message : '尚无后台会话记录')
+            .fontSize(fsz(11)).fontColor(MUTED).width('100%')
+
+          Text('工作模块：' + (this.bgManifest.length > 0 ? this.bgManifest : '读取中…'))
+            .fontSize(fsz(11)).fontColor(MUTED).width('100%')
+        }
+        .width('100%')
+        .padding(12)
+        .backgroundColor(CARD)
+        .borderRadius(14)
+        .alignItems(HorizontalAlign.Start)
+
+        // ---- 进度 ----
+        if (this.bgBusy) {
+          Column({ space: 6 }) {
+            Row() {
+              Text(this.bgMsg.length > 0 ? this.bgMsg : '执行中…')
+                .fontSize(fsz(11)).fontColor(TEXT).layoutWeight(1)
+              Text(this.bgPercent + '%').fontSize(fsz(11)).fontColor(ACCENT)
+            }
+            .width('100%')
+            Progress({ value: this.bgPercent, total: 100, type: ProgressType.Linear })
+              .width('100%').color(ACCENT)
+            Text(this.bgDetail).fontSize(fsz(10)).fontColor(MUTED).width('100%')
+          }
+          .width('100%').padding(12).backgroundColor(CARD2).borderRadius(14)
+          .alignItems(HorizontalAlign.Start)
+        } else if (this.bgMsg.length > 0) {
+          this.Out(this.bgMsg, this.bgMsg.indexOf('失败') >= 0 ? '#FF8A80' : MUTED)
+        }
+
+        // ---- 操作 ----
+        Column({ space: 10 }) {
+          Row({ space: 8 }) {
+            Button('安装工作模块')
+              .layoutWeight(1).height(42).backgroundColor(CARD2).fontColor(TEXT)
+              .fontSize(fsz(12)).enabled(!this.bgBusy)
+              .onClick(() => { this.doBgInstall(); })
+            Button('激活后台')
+              .layoutWeight(1).height(42).backgroundColor(ACCENT).fontColor(ON_ACCENT)
+              .fontSize(fsz(12)).enabled(!this.bgBusy)
+              .onClick(() => { this.doBgActivate(); })
+          }
+          .width('100%')
+
+          Row({ space: 8 }) {
+            Button('停止后台')
+              .layoutWeight(1).height(42).backgroundColor(DEL_BG).fontColor(DEL_TX)
+              .fontSize(fsz(12)).enabled(!this.bgBusy)
+              .onClick(() => { this.doBgStop(); })
+            Button('查看日志')
+              .layoutWeight(1).height(42).backgroundColor(CARD2).fontColor(TEXT)
+              .fontSize(fsz(12)).onClick(() => { this.doBgLog(); })
+          }
+          .width('100%')
+
+          Row({ space: 8 }) {
+            Text('会话时长（秒，0 = 不限）').fontSize(fsz(11)).fontColor(MUTED).layoutWeight(1)
+            TextInput({ text: this.bgSeconds, placeholder: '0' })
+              .width(90).height(36).backgroundColor(CARD2).fontColor(TEXT)
+              .fontSize(fsz(12)).type(InputType.Number)
+              .onChange((v: string) => { this.bgSeconds = v; })
+          }
+          .width('100%')
+        }
+        .width('100%')
+
+        if (this.bgLog.length > 0) {
+          this.Out(this.bgLog, MUTED)
+        }
+
+        // ---- 机制说明 ----
+        Column({ space: 6 }) {
+          Text('它是怎么跑的').fontSize(fsz(13)).fontWeight(FontWeight.Bold).fontColor(TEXT)
+          Text('1. 工作模块（entry_test）以 rawfile 内嵌在主包里，首次激活时由 shell（uid 2000）用 bm install 装到本机；')
+            .fontSize(fsz(11)).fontColor(MUTED)
+          Text('2. 启动命令走 /bin/nohup /bin/setsid 脱离当前会话，再 aa force-stop 杀掉本应用、aa test 拉起工作模块；')
+            .fontSize(fsz(11)).fontColor(MUTED)
+          Text('3. 工作模块没有界面、没有图标、不在最近任务里；它每 2 秒写一次心跳文件，本页靠心跳判断在线；')
+            .fontSize(fsz(11)).fontColor(MUTED)
+          Text('4. 停止时写一个标记文件，工作模块读到就自行收尾退出，不需要 root。')
+            .fontSize(fsz(11)).fontColor(MUTED)
+        }
+        .width('100%')
+        .padding(12)
+        .backgroundColor(CARD)
+        .borderRadius(14)
+        .alignItems(HorizontalAlign.Start)
+      }
+      .width('100%')
+      .padding(12)
+      .alignItems(HorizontalAlign.Start)
+    }
+    .scrollBar(BarState.Off)
+    .edgeEffect(EdgeEffect.Spring)
+    .width('100%').height('100%')
   }
 
   @Builder TermTab() {

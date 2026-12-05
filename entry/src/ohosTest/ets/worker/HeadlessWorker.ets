@@ -1,0 +1,261 @@
+import { abilityDelegatorRegistry } from '@kit.TestKit';
+import { preferences } from '@kit.ArkData';
+import { common } from '@kit.AbilityKit';
+import { BusinessError } from '@kit.BasicServicesKit';
+import { fileIo as fs } from '@kit.CoreFileKit';
+import { ApiServer } from '../../../main/ets/common/ApiServer';
+import { Gateway } from '../../../main/ets/common/Gateway';
+import {
+  BackgroundStatus, HEARTBEAT_MS, MAX_RUN_SECONDS, STATUS_FILE, STOP_FILE, writeTextAtomic
+} from '../../../main/ets/common/BackgroundSpec';
+
+/**
+ * HeadlessWorker —— 真正在后台干活的进程体。
+ *
+ * 它跑在 entry_test（ohosTest）里，由 `aa test -s mode worker` 拉起：
+ *   · 没有 ability、没有窗口、桌面没图标、最近任务里也看不到；
+ *   · 由测试框架托管，不受主应用生命周期影响；
+ *   · 与主模块同 bundle、同沙箱，所以直接读写同一批文件当 IPC。
+ *
+ * 它做的三件事：
+ *   1. 读主模块写好的 preferences（端口 / 令牌 / shell 开关），把 HTTP 网关
+ *      在后台重新监听起来 —— 界面被系统回收后接口仍然可用，这是本功能的核心价值；
+ *   2. 每 2 秒写一次心跳（STATUS_FILE），主模块靠它判断在线；
+ *   3. 轮询停止标记（STOP_FILE），读到就收尾退出。
+ */
+
+const PREFS = 'starpivot';
+const TAG = 'StarPivotWorker';
+
+/** 停止标记的轮询间隔：比心跳快一点，用户点「停止」不会等太久 */
+const STOP_POLL_MS: number = 500;
+
+export class WorkerRunResult {
+  ok: boolean = false;
+  status: BackgroundStatus = new BackgroundStatus();
+}
+
+export async function run(delegator: abilityDelegatorRegistry.AbilityDelegator,
+                          runSeconds: number): Promise<BackgroundStatus> {
+  if (!Number.isFinite(runSeconds) || runSeconds < 0 ||
+    (runSeconds > 0 && runSeconds < 1) || runSeconds > MAX_RUN_SECONDS) {
+    throw new Error('后台会话时长必须是 0（不限时）或 1~' + MAX_RUN_SECONDS + ' 秒');
+  }
+  const ctx: common.Context = delegator.getAppContext();
+  const worker: HeadlessWorker = new HeadlessWorker(ctx, runSeconds);
+  return await worker.run();
+}
+
+class HeadlessWorker {
+  private ctx: common.Context;
+  private status: BackgroundStatus = new BackgroundStatus();
+  private api: ApiServer = new ApiServer();
+  private heartbeatTimer: number = -1;
+  private storageFailed: boolean = false;
+  private runSeconds: number = 0;
+
+  constructor(ctx: common.Context, runSeconds: number) {
+    this.ctx = ctx;
+    this.runSeconds = runSeconds;
+    this.status.startedAt = Date.now();
+    this.status.expiresAt = runSeconds === 0 ? 0 : this.status.startedAt + runSeconds * 1000;
+    this.status.state = 'idle';
+    this.status.message = '正在初始化后台会话';
+  }
+
+  private dir(): string {
+    return this.ctx.filesDir;
+  }
+
+  private statusPath(): string {
+    return this.dir() + '/' + STATUS_FILE;
+  }
+
+  private stopPath(): string {
+    return this.dir() + '/' + STOP_FILE;
+  }
+
+  async run(): Promise<BackgroundStatus> {
+    this.status.running = true;
+    console.info('[' + TAG + '] start seconds=' + this.runSeconds);
+    try {
+      // 上一次的停止标记必须先清掉，否则这一轮刚起来就会自己退
+      this.clearStop();
+
+      // 心跳先起来：哪怕后面托管网关失败，主模块也能看到「活着但在报错」
+      this.heartbeatTimer = setInterval(() => {
+        try {
+          this.saveStatus();
+        } catch (e) {
+          this.storageFailed = true;
+          this.reportError(e as BusinessError, '心跳写入失败');
+        }
+      }, HEARTBEAT_MS);
+      this.saveStatus();
+
+      await this.serveGateway();
+
+      // 主循环：只做三件事 —— 看停止标记、看是否到期、刷新计数
+      while (!this.isExpired() && !this.storageFailed) {
+        if (this.stopRequested()) {
+          this.status.state = 'finished';
+          this.status.message = '收到停止标记，后台会话已结束';
+          break;
+        }
+        if (this.api.isRunning) {
+          this.status.servedCount = this.api.served;
+        }
+        await sleep(STOP_POLL_MS);
+      }
+      if (!this.storageFailed && this.status.state !== 'error' && this.status.state !== 'finished') {
+        this.status.state = 'finished';
+        this.status.message = '本次限时后台会话已结束';
+      }
+    } catch (e) {
+      this.reportError(e as BusinessError, '后台会话异常');
+    } finally {
+      this.shutdown();
+    }
+    return this.status;
+  }
+
+  /**
+   * 按主模块保存的偏好托管网关。
+   * apiOn 关着就只心跳不监听 —— 不能因为用户装了这个功能就偷偷开一个 shell 服务。
+   */
+  private async serveGateway(): Promise<void> {
+    let on: boolean = false;
+    let port: number = 18790;
+    let token: string = '';
+    let shell: boolean = false;
+    try {
+      const store: preferences.Preferences = await preferences.getPreferences(this.ctx, PREFS);
+      on = store.getSync('apiOn', false) as boolean;
+      port = store.getSync('apiPort', 18790) as number;
+      token = store.getSync('token', '') as string;
+      shell = store.getSync('apiShell', false) as boolean;
+    } catch (e) {
+      this.status.state = 'waiting';
+      this.status.message = '读不到网关配置，仅维持心跳';
+      this.saveStatus();
+      return;
+    }
+
+    if (!on) {
+      this.status.state = 'waiting';
+      this.status.message = '接口开关未打开，本次只在后台维持心跳';
+      this.saveStatus();
+      return;
+    }
+    if (token.length < 12) {
+      this.status.state = 'waiting';
+      this.status.message = '本机令牌尚未生成，先打开一次主界面再激活';
+      this.saveStatus();
+      return;
+    }
+    if (port <= 0 || port > 65535) {
+      this.status.state = 'error';
+      this.status.errorCode = 'BAD_PORT';
+      this.status.message = '端口非法：' + port;
+      this.saveStatus();
+      return;
+    }
+
+    Gateway.init(this.ctx);
+    this.api.setShell(shell);
+    this.api.setLogger((msg: string) => {
+      console.info('[' + TAG + '] ' + msg);
+    });
+    try {
+      await this.api.start(port, token);
+    } catch (e) {
+      const err = e as BusinessError;
+      this.status.state = 'error';
+      this.status.errorCode = String(err.code);
+      // 端口被占多半是主界面还开着同一个网关：说清楚，别让人以为功能坏了
+      this.status.message = '网关监听 ' + port + ' 失败（' + err.message +
+        '）；若主界面仍在前台并已开启接口，这属于正常现象';
+      this.saveStatus();
+      return;
+    }
+    this.status.port = port;
+    this.status.serving = true;
+    this.status.state = 'serving';
+    this.status.message = '后台托管网关 127.0.0.1:' + port;
+    this.saveStatus();
+  }
+
+  private shutdown(): void {
+    try {
+      if (this.api.isRunning) {
+        this.status.servedCount = this.api.served;
+        this.api.stop();
+      }
+    } catch (e) {
+    }
+    this.status.serving = false;
+    this.status.running = false;
+    if (this.heartbeatTimer !== -1) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = -1;
+    }
+    try {
+      // 退出前再写一次：把 running=false 落盘，主模块立刻就能看到离线
+      this.saveStatus();
+    } catch (e) {
+    }
+    this.clearStop();
+    console.info('[' + TAG + '] exit state=' + this.status.state);
+  }
+
+  private isExpired(): boolean {
+    return this.status.expiresAt > 0 && Date.now() >= this.status.expiresAt;
+  }
+
+  private stopRequested(): boolean {
+    try {
+      return fs.accessSync(this.stopPath());
+    } catch (e) {
+      return false;
+    }
+  }
+
+  private clearStop(): void {
+    try {
+      if (fs.accessSync(this.stopPath())) {
+        fs.unlinkSync(this.stopPath());
+      }
+    } catch (e) {
+    }
+  }
+
+  private saveStatus(): void {
+    this.status.heartbeatAt = Date.now();
+    this.status.channel = Gateway.active;
+    writeTextAtomic(this.statusPath(), JSON.stringify(this.status));
+  }
+
+  private reportError(error: BusinessError, message: string): void {
+    this.status.errorCode = String(error.code);
+    this.status.state = 'error';
+    this.status.message = message + '：' + error.message;
+    console.error('[' + TAG + '] code=' + this.status.errorCode + ' ' + error.message);
+    try {
+      this.saveStatus();
+    } catch (e) {
+    }
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise<void>((resolve: () => void) => {
+    setTimeout(() => {
+      resolve();
+    }, ms);
+  });
+}
+
+/** 供 runner 判断一次会话是否算正常结束 */
+export function succeeded(st: BackgroundStatus): boolean {
+  return st.state === 'serving' || st.state === 'waiting' || st.state === 'finished';
+}

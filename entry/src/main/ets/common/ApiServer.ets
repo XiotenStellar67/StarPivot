@@ -52,6 +52,8 @@ export class ApiServer {
   isRunning: boolean = false;
   /** /v1/shell 开关，默认关：这条端点等于把 shell 借给任何拿到令牌的本机应用 */
   private shellOn: boolean = false;
+  /** 已服务的请求数（含失败），后台页与心跳用它报「这次会话干了多少活」 */
+  served: number = 0;
 
   setShell(on: boolean): void {
     this.shellOn = on;
@@ -111,6 +113,7 @@ export class ApiServer {
   }
 
   private serve(client: socket.TCPSocketConnection): void {
+    this.served++;
     let buf: string = '';
     let done: boolean = false;
     const dec: util.TextDecoder = util.TextDecoder.create('utf-8', { ignoreBOM: true });

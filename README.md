@@ -3,7 +3,7 @@
 > 把 HarmonyOS 的 **HDC / hdc shell（设备端 uid=2000 shell）** 能力封装成一套本地 HTTP 接口，
 > 供设备上的其它应用调用；同时自带图形界面，可直接操作截屏、进程、文件、应用与诊断。
 
-**包名** `com.starpivot.xs` ｜ **版本** 1.2.1（versionCode 1002001）｜ **平台** HarmonyOS / OpenHarmony，API 12+，编译 SDK 26
+**包名** `com.starpivot.xs` ｜ **版本** 1.3.0（versionCode 1003000）｜ **平台** HarmonyOS / OpenHarmony，API 12+，编译 SDK 26
 
 ---
 
@@ -25,7 +25,7 @@ StarPivot 通过两条路径拿到 `uid=2000(shell)` 的执行能力，再把能
 
 ## 二、能力一览
 
-界面底栏四项：**概览 / 功能 / 接口 / 关于**。「功能」页左侧侧栏切换七个子页：
+界面底栏四项：**概览 / 功能 / 接口 / 关于**。「功能」页左侧侧栏切换八个子页：
 
 | 子页 | 能力 |
 |---|---|
@@ -36,6 +36,7 @@ StarPivot 通过两条路径拿到 `uid=2000(shell)` 的执行能力，再把能
 | 解锁 | 亮屏 → 上滑 → PIN 输入（PIN 只存本机，不接受外部传入） |
 | 诊断 | DFX 固定只读用例、崩溃列表/详情、沙箱隔离对照探测 |
 | 终端 | 任意 shell 命令，自带 cwd 维持、历史 50 条、输出上限 200 KB、单条 30 秒超时 |
+| 后台 | 无界面 worker 托管网关：界面被划掉/回收后接口仍然可用；装模块、激活、停止、看心跳与日志 |
 
 **本地 HTTP 网关**：默认 `127.0.0.1:18790`，除 `/v1/ping` 外全部要求请求头 `X-StarPivot-Token`。
 令牌首次启动随机生成并持久化，可在「接口」页查看/复制。
@@ -115,10 +116,19 @@ node broker.js          # 监听 127.0.0.1:18791
 │     ├─ common/Gateway.ets      能力封装，PC / 本机两条通道统一
 │     ├─ common/LocalHdc.ets     免电脑直连 hdcd 的协议实现
 │     ├─ common/Broker.ets       PC broker 客户端
+│     ├─ common/BackgroundSpec.ets   后台契约（文件名 / 心跳窗口 / 状态结构）
+│     ├─ common/BackgroundHost.ets   后台常驻：装、启、停、读心跳
+│     ├─ common/WorkerInstaller.ets  内嵌 worker 的校验 / 传输 / bm install
 │     ├─ pages/Index.ets         全部界面
 │     └─ entryability/           入口 Ability
+│  └─ src/ohosTest/            无界面工作模块（entry_test）+ 测试运行器
+│     ├─ ets/testrunner/OpenHarmonyTestRunner.ets   worker / probe / 单测三模式
+│     └─ ets/worker/HeadlessWorker.ets             后台体：托管网关 + 心跳
 ├─ hvigor/                   构建工具配置
 ├─ pc-broker/                电脑侧 broker（Node.js）
+├─ tools/embed-worker.py     把 worker HAP 内嵌进主包 rawfile
+├─ scripts/                  build-all.sh / build-worker.sh / bgctl.sh
+├─ sign/                     自签材料（profile 模板 + 证书链）
 ├─ release/                  1.2.1 发行产物（HAP + 发行说明）
 ├─ docs/                     零基础文档（快速开始 / 名词解释 / FAQ / 接口调用 / 更新说明）
 ├─ build.ps1                 构建脚本（-Release 出发行包）
@@ -163,6 +173,10 @@ node broker.js          # 监听 127.0.0.1:18791
 4. `targetSdkVersion` 未显式配置（沿用 compatible 值），构建会有一条 hvigor 提示。
 5. 接口文档以 `docs/接口调用.md` 与 `ApiServer.ets` 为准；接口页的内联说明为速查版。
 6. 仅在 MatePad 11.5 S（SLG-W50，OpenHarmony 7.0.0.111，API 26）上实测；其它机型未验证。
+7. 「后台」页依赖 `entry_test` 工作模块**必须用调试签名**才装得上；AGC 上架包会被系统以
+   「应用来源不受信任」拒装 worker，因此该功能只面向自签侧载。
+8. 后台运行的真机行为（`aa test` 拉起、心跳、停止标记）尚未在有设备的机器上回归，
+   首次使用请按 [`docs/后台运行.md`](docs/后台运行.md) 的自查清单走一遍。
 
 ---
 
@@ -175,6 +189,7 @@ node broker.js          # 监听 127.0.0.1:18791
 | [`docs/常见问题.md`](docs/常见问题.md) | 装不上、连不上、401、`Permission denied`、签名报错 |
 | [`docs/接口调用.md`](docs/接口调用.md) | 要在自己的应用或脚本里调它的接口 |
 | [`docs/更新说明-相对1.2.0.md`](docs/更新说明-相对1.2.0.md) | 想知道 1.2.1 相对上一版改了什么 |
+| [`docs/后台运行.md`](docs/后台运行.md) | 要懂「界面关掉接口还在」是怎么做到的，或要改这套机制 |
 | [`XS-UI-设计规格文档.md`](XS-UI-设计规格文档.md) | 要改界面配色 / 字号 / 间距 |
 
 ---

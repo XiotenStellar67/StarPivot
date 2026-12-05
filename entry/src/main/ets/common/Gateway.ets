@@ -24,7 +24,7 @@ export class Gateway {
   static active: string = 'none';   // 'pc' | 'local' | 'none'
   static lastError: string = '';
 
-  private static ctx: common.UIAbilityContext | null = null;
+  private static ctx: common.Context | null = null;
   private static checkedAt: number = 0;
   /** 设备信息缓存：ping 不必每次都跑 param get */
   private static infoCache: HealthInfo | null = null;
@@ -38,7 +38,7 @@ export class Gateway {
     return "'" + s.split("'").join("'\\''") + "'";
   }
 
-  static init(ctx: common.UIAbilityContext): void {
+  static init(ctx: common.Context): void {
     Gateway.ctx = ctx;
     try {
       preferences.getPreferences(ctx, PREFS).then((store: preferences.Preferences) => {
@@ -49,7 +49,7 @@ export class Gateway {
     }
   }
 
-  static async setMode(ctx: common.UIAbilityContext, mode: string): Promise<void> {
+  static async setMode(ctx: common.Context, mode: string): Promise<void> {
     Gateway.mode = mode;
     Gateway.checkedAt = 0;
     try {
@@ -69,7 +69,7 @@ export class Gateway {
   private static closePc(): void {
   }
 
-  private static context(): common.UIAbilityContext | null {
+  private static context(): common.Context | null {
     return Gateway.ctx;
   }
 
@@ -110,7 +110,7 @@ export class Gateway {
       }
       Gateway.active = 'local';
     }
-    const ctx: common.UIAbilityContext | null = Gateway.context();
+    const ctx: common.Context | null = Gateway.context();
     if (ctx === null) {
       Gateway.lastError = '缺少上下文';
       return null;
@@ -176,7 +176,7 @@ export class Gateway {
       }
       Gateway.modDropToLocal();
     }
-    const ctx: common.UIAbilityContext | null = Gateway.context();
+    const ctx: common.Context | null = Gateway.context();
     if (ctx === null) {
       const fail: ExecResult = { code: -1, out: '', err: '缺少上下文' };
       return fail;
@@ -348,7 +348,7 @@ export class Gateway {
 
   /** 本机保存的锁屏 PIN：只在本进程内使用，任何 API 入参都不接受 PIN */
   static localPin(): string {
-    const c: common.UIAbilityContext | null = Gateway.ctx;
+    const c: common.Context | null = Gateway.ctx;
     if (c === null) {
       return '';
     }
