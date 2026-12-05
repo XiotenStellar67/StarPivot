@@ -484,12 +484,12 @@ export class LocalHdc {
   /** 单飞：同一时刻只允许一次握手，避免两条请求同时建连把 rx 冲掉 */
   private static connecting: Promise<boolean> | null = null;
 
-  private static async getPrefs(ctx: common.UIAbilityContext): Promise<preferences.Preferences> {
+  private static async getPrefs(ctx: common.Context): Promise<preferences.Preferences> {
     return await preferences.getPreferences(ctx, PREFS);
   }
 
   /** 载入（或首次生成）本机密钥，RSA-3072 */
-  static async ensureKey(ctx: common.UIAbilityContext): Promise<boolean> {
+  static async ensureKey(ctx: common.Context): Promise<boolean> {
     if (LocalHdc.key !== null) {
       return true;
     }
@@ -526,7 +526,7 @@ export class LocalHdc {
     }
   }
 
-  static async publicKeyPem(ctx: common.UIAbilityContext): Promise<string> {
+  static async publicKeyPem(ctx: common.Context): Promise<string> {
     const ok: boolean = await LocalHdc.ensureKey(ctx);
     if (!ok || LocalHdc.key === null) {
       return '';
@@ -637,7 +637,7 @@ export class LocalHdc {
   }
 
   /** 找 hdcd 端口：已知端口 -> 缓存端口 -> /proc -> 扫临时端口段；每条命中都先 hello 验证 */
-  static async discover(ctx: common.UIAbilityContext, fast: boolean): Promise<socket.TCPSocket | null> {
+  static async discover(ctx: common.Context, fast: boolean): Promise<socket.TCPSocket | null> {
     const cand: number[] = [];
     for (let i = 0; i < KNOWN_PORTS.length; i++) {
       cand.push(KNOWN_PORTS[i]);
@@ -716,7 +716,7 @@ export class LocalHdc {
     return null;
   }
 
-  private static async savePort(ctx: common.UIAbilityContext, p: number): Promise<void> {
+  private static async savePort(ctx: common.Context, p: number): Promise<void> {
     try {
       LocalHdc.phase = '端口 ' + String(p);
       const store: preferences.Preferences = await LocalHdc.getPrefs(ctx);
@@ -813,7 +813,7 @@ export class LocalHdc {
   }
 
   /** 已存活就直接复用；否则全局单飞建连，绝不再并发握手 */
-  static async connect(ctx: common.UIAbilityContext, fast: boolean): Promise<boolean> {
+  static async connect(ctx: common.Context, fast: boolean): Promise<boolean> {
     if (LocalHdc.isAlive()) {
       return true;
     }
@@ -832,7 +832,7 @@ export class LocalHdc {
   }
 
   /** 建连一定要在全局锁里做：任何在途 exec 都不该被换 socket */
-  static async connectLocked(ctx: common.UIAbilityContext, fast: boolean): Promise<boolean> {
+  static async connectLocked(ctx: common.Context, fast: boolean): Promise<boolean> {
     const release: () => void = await LocalHdc.acquireLock();
     try {
       return await LocalHdc.connect(ctx, fast);
@@ -841,7 +841,7 @@ export class LocalHdc {
     }
   }
 
-  private static async connectOnce(ctx: common.UIAbilityContext, fast: boolean): Promise<boolean> {
+  private static async connectOnce(ctx: common.Context, fast: boolean): Promise<boolean> {
     LocalHdc.lastError = '';
     LocalHdc.phase = '准备密钥';
     try {
@@ -860,7 +860,7 @@ export class LocalHdc {
     }
   }
 
-  private static async connectInner(ctx: common.UIAbilityContext, fast: boolean): Promise<boolean> {
+  private static async connectInner(ctx: common.Context, fast: boolean): Promise<boolean> {
     const keyOk: boolean = await LocalHdc.ensureKey(ctx);
     if (!keyOk || LocalHdc.key === null) {
       return false;
@@ -1085,7 +1085,7 @@ export class LocalHdc {
   }
 
   /** 串行执行：内部保证同一时刻只有一个会话在用，断链自动重连一次 */
-  static async exec(ctx: common.UIAbilityContext, cmd: string, timeout: number,
+  static async exec(ctx: common.Context, cmd: string, timeout: number,
                     endMark: string = ''): Promise<string> {
     const release: () => void = await LocalHdc.acquireLock();
     try {
