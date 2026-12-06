@@ -1,7 +1,7 @@
 {
   "app": {
-    "bundleName": "com.starpivot.xs",
-    "vendor": "xiotenstellar67",
+    "bundleName": "com.starpivot.hdctool.xs",
+    "vendor": "mahaohang",
     "versionCode": 10020096,
     "versionName": "1.2.7.26",
     "icon": "$media:app_icon",

@@ -105,9 +105,9 @@ export class WorkerInstaller {
         bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
       // API 18 的 BundleInfo 上叫 name，新版本才加了 bundleName 字段
       const n: string = info.name;
-      return n !== undefined && n !== null && n.length > 0 ? n : 'com.starpivot.xs';
+      return n !== undefined && n !== null && n.length > 0 ? n : 'com.starpivot.hdctool.xs';
     } catch (e) {
-      return 'com.starpivot.xs';
+      return 'com.starpivot.hdctool.xs';
     }
   }
 

@@ -22,8 +22,7 @@
       {
         "name": "ohos.permission.KEEP_BACKGROUND_RUNNING"
       },
-      // 定位只用于申请 location 类型长时任务，坐标不保存、不上传、不写日志。
-      // 平板无法使用 taskKeeping，需要这一个才能稳定拿到长时任务。
+      // 历史保留声明（1.2.2 曾用于 location 类型长时任务）；1.2.7.17 起 KeepAlive.ets 已移除 location 模式，当前不再请求定位权限或读取位置。
       {
         "name": "ohos.permission.APPROXIMATELY_LOCATION",
         "reason": "$string:reason_location",
@@ -55,7 +54,7 @@
         "startWindowIcon": "$media:appicon_pivot",
         "startWindowBackground": "$color:start_window_background",
         "exported": true,
-        // 长时任务类型：taskKeeping（PC/2in1）→ location（平板/手机，需授权）→ dataTransfer（兜底）
+        // 声明了长时任务类型（1.2.7.17 起 KeepAlive.ets 实际按 multiDeviceConnection → dataTransfer → taskKeeping 尝试，不再使用 location）
         "backgroundModes": [
           "taskKeeping",
           "location",

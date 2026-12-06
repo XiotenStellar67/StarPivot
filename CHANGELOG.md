@@ -1,5 +1,36 @@
 > 面向使用者的完整对比（含行为变化与升级注意）见各版本的 `docs/更新说明-相对X.md`。
 
+## 1.2.7.26 — 2026-12-06
+
+- 基线：上游 v1.2.7.26（commit `c9ed049`，2026-12-06 15:41）
+- 迁移的 3 项关键修复：
+  - `ApiServer`：字节级 HTTP 请求解析（修中文请求体卡死 15 秒）、16KB `ArrayBuffer` 分片响应（修 >74KB 截断）、按端点分档超时（18/35/50/65/95 秒）
+  - `LocalHdc`：`abortSeq` 取消机制、帧头大端解析修正（`protoLen` 5-6 字节、`dataSize` 7-10 字节）、`discover` 清理多余 socket
+  - `Gateway`：新增 `reset()` 与 `isQuickAlive()`
+- 修复的 6 个上游既有 Bug：
+  - `BackgroundHost` 与 `HeadlessWorker` 心跳/停止文件目录错位（统一使用 `getApplicationContext().filesDir`）
+  - `WORKER_WAIT` 从 8 秒改为 `MAX_RUN_SECONDS`（43200 秒，避免提前杀死正在重试 `Driver.create()` 的 worker）
+  - `HeadlessWorker` 传 `entry_test` 上下文导致 `preferences` 隔离（改用 `createModuleContext('entry')`）
+  - `LocalHdc.rawExec` 带 `endMark` 时仍被 700ms `idleLimit` 早退截断
+  - `LocalHdc.discover` 多端口命中或 `abort` 时泄漏 `TCPSocket`
+  - `ApiServer` 超时后 `routeP` 及异步 `close()` 等未捕获的 Promise rejection
+- 新增：
+  - 「AI 指南」页（底栏中间突出按钮，tab 索引 3），含鸿蒙 App 接入、卓易通接入、可复制 AI 提示词、skill 说明
+  - 「接口」页监听地址开关「允许局域网/容器访问」（默认关 `127.0.0.1`，可开 `0.0.0.0`，存 preferences 键 `listenAll`，切换需重启网关）
+  - `.gitignore`
+- 变更与发行信息：
+  - 包名：`com.starpivot.xs` → `com.starpivot.hdctool.xs`，`vendor`：`mahaohang`，`versionName`：`1.2.7.26`，`versionCode`：`10020096`
+  - 签名：华为 AGC `release` 签名（有效期 2026-12-06 ~ 2029-12-06，1096 天，无设备限制），主包大小 `1,214,214` 字节（含内嵌 worker `768,867 B`），SHA256 `9D588909C1B8684C72C3E407D6B00DCCC68DF971D167E5862A8D3FA6D228890D`（**发布包见 GitHub Releases 附件**，仓库默认忽略 `*.hap`）
+- 收尾修复（同日 20:12 重构建）：
+  - 「接口」页新增 **「解锁 PIN」** 输入框（存 preferences 键 `unlockPin`，含「保存 / 清除」与「已保存 / 未保存」状态提示），修复 `/v1/screen/unlock` 因主包删除 `UnlockTab` 而无法设置 PIN 的断链
+  - AI 指南页「3. 配套 Skill」去掉打不开的占位仓库 URL（形如 github.com/…/starpivot-phone-control），改为中性表述（发布地址待补充，可搜索 GitHub 关键词）
+  - `docs/接口调用.md` 全量重写：45 条端点逐条对账（补齐 `/v1/capabilities`、`/v1/device/cluster`、`/v1/file/base64`），补监听地址开关（`listenAll`）说明与超时表
+  - README / 常见问题 / 开发者接口文档 / XS工具箱 README 同步 PIN 入口与 XS工具箱「需单独构建、包名非全小写」说明
+- 已知限制：
+  - 虚拟屏不可用（`ACCESS_VIRTUAL_SCREEN` 为 `system_basic`，个人开发者 `allowed-acls` 恒为空，安装报 `9568289`）
+  - 卓易通容器在部分网络模式下即使打开监听开关，容器 NAT 仍可能导致 TCP 只到 `SYN_RECV`
+  - `/v1/shell` 默认关闭，需手动打开；主包只保留终端，其余工具在 `XS工具箱`（独立工程，仓库内无构建产物，需自行构建）
+
 ## 1.2.7.3 — 2026-12-06
 
 **修掉「worker 装了却没用」的逻辑错误。** 旧版点「激活后台」先跑 `ensure()`，其快速路径要求

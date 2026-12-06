@@ -173,6 +173,7 @@ class HeadlessWorker {
     let port: number = 18790;
     let token: string = '';
     let shell: boolean = false;
+    let listenAll: boolean = false;
     let got: boolean = false;
 
     // ── 先读 base 级共享配置文件 ──────────────────────────────────────
@@ -185,7 +186,7 @@ class HeadlessWorker {
     // 同 bundle 同 UID，两条路径 worker 都读得到。
     const cfgPaths: string[] = [
       this.ctx.filesDir + '/' + API_CONFIG_FILE,
-      '/data/app/el2/100/base/com.starpivot.xs/haps/entry/files/' + API_CONFIG_FILE
+      '/data/app/el2/100/base/com.starpivot.hdctool.xs/haps/entry/files/' + API_CONFIG_FILE
     ];
     let raw: string = '';
     for (const p of cfgPaths) {
@@ -206,9 +207,10 @@ class HeadlessWorker {
         port = typeof cfg.apiPort === 'number' ? cfg.apiPort : 18790;
         token = typeof cfg.token === 'string' ? cfg.token : '';
         shell = cfg.apiShell === true;
+        listenAll = cfg.listenAll === true;
         got = true;
         this.logLine('网关配置来自共享文件：on=' + on + ' port=' + port
-          + ' tokenLen=' + token.length + ' shell=' + shell);
+          + ' tokenLen=' + token.length + ' shell=' + shell + ' listenAll=' + listenAll);
       }
     } catch (e) {
       this.logLine('共享配置读取失败：' + (e as Error).message);
@@ -222,6 +224,7 @@ class HeadlessWorker {
         port = store.getSync('apiPort', 18790) as number;
         token = store.getSync('token', '') as string;
         shell = store.getSync('apiShell', false) as boolean;
+        listenAll = store.getSync('listenAll', false) as boolean;
         got = on || token.length > 0;
         this.logLine('网关配置来自 preferences：on=' + on + ' tokenLen=' + token.length);
       } catch (e) {
@@ -242,9 +245,10 @@ class HeadlessWorker {
         port = store2.getSync('apiPort', 18790) as number;
         token = store2.getSync('token', '') as string;
         shell = store2.getSync('apiShell', false) as boolean;
+        listenAll = store2.getSync('listenAll', false) as boolean;
         got = on || token.length > 0;
         this.logLine('网关配置来自 entry 模块 preferences：on=' + on + ' port=' + port
-          + ' tokenLen=' + token.length + ' shell=' + shell);
+          + ' tokenLen=' + token.length + ' shell=' + shell + ' listenAll=' + listenAll);
       } catch (e) {
         this.logLine('entry 模块 context 读取失败：' + (e as Error).message);
       }
@@ -277,13 +281,21 @@ class HeadlessWorker {
       return;
     }
 
-    Gateway.init(this.ctx);
+    // [DSH-FIX-P03] 传入 entry 主模块上下文，避免跨模块 preferences 隔离导致密钥/connMode/PIN 丢失
+    let gwCtx: common.Context = this.ctx;
+    try {
+      gwCtx = this.ctx.createModuleContext('entry');
+    } catch (e) {
+    }
+    Gateway.init(gwCtx);
+    this.api.setContext(gwCtx);
     this.api.setShell(shell);
+    this.api.setListenAll(listenAll);
     this.api.setLogger((msg: string) => {
       console.info('[' + TAG + '] ' + msg);
     });
     try {
-      await this.api.start(port, token);
+      await this.api.start(port, token, listenAll);
     } catch (e) {
       const err = e as BusinessError;
       this.status.state = 'error';
@@ -297,7 +309,7 @@ class HeadlessWorker {
     this.status.port = port;
     this.status.serving = true;
     this.status.state = 'serving';
-    this.status.message = '后台托管网关 127.0.0.1:' + port;
+    this.status.message = '后台托管网关 ' + this.api.getListenAddress() + ':' + port;
     this.saveStatus();
   }
 

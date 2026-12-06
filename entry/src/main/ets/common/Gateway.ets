@@ -28,6 +28,8 @@ export class Gateway {
   private static checkedAt: number = 0;
   /** 设备信息缓存：ping 不必每次都跑 param get */
   private static infoCache: HealthInfo | null = null;
+  /** [DSH-FIX-P17] 随 Gateway.reset() 单调递增，用于中止 capture / pullBase64 的外层重试循环 */
+  private static resetSeq: number = 0;
 
   /**
    * 把外部传进来的路径 / 包名安全地包成 shell 参数。
@@ -41,10 +43,8 @@ export class Gateway {
   static init(ctx: common.Context): void {
     Gateway.ctx = ctx;
     try {
-      preferences.getPreferences(ctx, PREFS).then((store: preferences.Preferences) => {
-        Gateway.mode = store.getSync(K_MODE, 'auto') as string;
-      }).catch(() => {
-      });
+      const store: preferences.Preferences = preferences.getPreferencesSync(ctx, { name: PREFS });
+      Gateway.mode = store.getSync(K_MODE, 'auto') as string;
     } catch (e) {
     }
   }
@@ -69,6 +69,23 @@ export class Gateway {
   private static closePc(): void {
   }
 
+  /**
+   * [SP-FIX-RESET] 强制丢弃当前所有连接状态。
+   * 供 API 网关在某次请求超时(504)时调用：底层 hdcd 会话若已经僵死，
+   * 不主动 close 会让在途 readFrame 空等到自己的 20s timeout，
+   * 多个超时请求叠加就把串行队列彻底堵死（拔 USB / hdcd 重启后的现象）。
+   * close 之后下一次 exec 会走"未存活 -> 重连"路径，拿到全新会话。
+   */
+  static reset(): void {
+    Gateway.resetSeq++;
+    LocalHdc.abort();
+    Gateway.active = 'none';
+    Gateway.checkedAt = 0;
+    Gateway.localOk = false;
+    Gateway.pcOk = false;
+    Gateway.infoCache = null;
+  }
+
   private static context(): common.Context | null {
     return Gateway.ctx;
   }
@@ -77,6 +94,10 @@ export class Gateway {
   static async resolve(force: boolean): Promise<string> {
     if (!force && Gateway.active !== 'none' && Date.now() - Gateway.checkedAt < 60000) {
       return Gateway.active;
+    }
+    if (!force && Gateway.mode === 'auto' && Gateway.active === 'local' && LocalHdc.isAlive()) {
+      Gateway.checkedAt = Date.now();
+      return 'local';
     }
     Gateway.checkedAt = Date.now();
     if (Gateway.mode === 'local') {
@@ -100,7 +121,17 @@ export class Gateway {
     return 'local';
   }
 
-  static async health(): Promise<HealthInfo | null> {
+  static isQuickAlive(): boolean {
+    if (Gateway.active === 'local') {
+      return LocalHdc.isAlive();
+    }
+    if (Gateway.active === 'pc') {
+      return Gateway.pcOk;
+    }
+    return false;
+  }
+
+  static async health(fastOnly: boolean = false): Promise<HealthInfo | null> {
     const ch: string = await Gateway.resolve(false);
     if (ch === 'pc') {
       const h: HealthInfo | null = await Broker.health();
@@ -118,7 +149,7 @@ export class Gateway {
     let ok: boolean = false;
     try {
       // 已存活就复用，绝不在 exec 进行中另起一次握手（那会把在途请求的回包冲掉）
-      ok = LocalHdc.isAlive() ? true : await LocalHdc.connectLocked(ctx, false);
+      ok = LocalHdc.isAlive() ? true : await LocalHdc.connectLocked(ctx, fastOnly);
     } catch (e) {
       Gateway.lastError = '本机连接异常：' + (e as Error).message;
       LocalHdc.close();
@@ -195,7 +226,11 @@ export class Gateway {
 
   /** 大输出命令统一带结束标记：收到哨兵就立刻返回，不靠空闲窗口猜，避免白等与截断 */
   static async execMarked(cmd: string, timeout: number = 20000): Promise<ExecResult> {
-    return await Gateway.exec(cmd + '; echo; echo @@SPEND@@', timeout, '@@SPEND@@');
+    let c: string = cmd.trim();
+    while (c.endsWith(';')) {
+      c = c.substring(0, c.length - 1).trim();
+    }
+    return await Gateway.exec(c + '; echo; echo @@SPEND@@', timeout, '@@SPEND@@');
   }
 
   private static modDropToLocal(): void {
@@ -230,11 +265,18 @@ export class Gateway {
     const hPx: number = height > 0 ? Math.max(400, height) : Math.round(wPx * dh / dw);
     const geo: string = exp < 0 && height <= 0
       ? '' : (' -w ' + String(wPx) + ' -h ' + String(hPx));
+    const seq: number = Gateway.resetSeq;
     for (let attempt = 0; attempt < 3; attempt++) {
+      if (Gateway.resetSeq !== seq) {
+        return '';
+      }
       const r: ExecResult = await Gateway.exec(
         'rm -f ' + shot + '; snapshot_display' + geo + ' -f ' + shot + ' >/dev/null 2>&1; ' +
           'echo @@SZ@@; stat -c %s ' + shot + ' 2>/dev/null || wc -c < ' + shot + '; echo @@END@@',
         30000, '@@END@@');
+      if (Gateway.resetSeq !== seq || r.err.indexOf('中止') >= 0) {
+        return '';
+      }
       if (r.code !== 0) {
         continue;
       }
@@ -245,6 +287,9 @@ export class Gateway {
         continue;
       }
       const b64: string = await Gateway.pullBase64(shot, size);
+      if (Gateway.resetSeq !== seq) {
+        return '';
+      }
       if (b64.length > 0) {
         return b64;
       }
@@ -255,9 +300,16 @@ export class Gateway {
 
   /** 取回文件的 base64；expectSize 已知时严格校验长度，长度不符视为传输截断并重试 */
   static async pullBase64(remotePath: string, expectSize: number = 0): Promise<string> {
+    const seq: number = Gateway.resetSeq;
     const ch: string = await Gateway.resolve(false);
+    if (Gateway.resetSeq !== seq) {
+      return '';
+    }
     if (ch === 'pc') {
       const b: string = await Broker.pullBase64(remotePath);
+      if (Gateway.resetSeq !== seq) {
+        return '';
+      }
       if (b.length > 0) {
         return b;
       }
@@ -265,9 +317,15 @@ export class Gateway {
     }
     const want: number = expectSize > 0 ? Math.ceil(expectSize / 3) * 4 : 0;
     for (let attempt = 0; attempt < 2; attempt++) {
+      if (Gateway.resetSeq !== seq) {
+        return '';
+      }
       const r: ExecResult = await Gateway.exec(
         'base64 -w 0 "' + remotePath + '" 2>&1; echo; echo @@B64@@',
         expectSize > 262144 ? 90000 : 60000, '@@B64@@');
+      if (Gateway.resetSeq !== seq || r.err.indexOf('中止') >= 0) {
+        return '';
+      }
       if (r.code !== 0) {
         continue;
       }
@@ -312,7 +370,7 @@ export class Gateway {
   }
 
   static async tap(x: number, y: number): Promise<ExecResult> {
-    return Gateway.exec('uitest uiInput click ' + Math.round(x) + ' ' + Math.round(y), 15000);
+    return Gateway.execMarked('uitest uiInput click ' + Math.round(x) + ' ' + Math.round(y), 15000);
   }
 
   static async swipe(x1: number, y1: number, x2: number, y2: number, duration: number): Promise<ExecResult> {
@@ -327,23 +385,23 @@ export class Gateway {
     if (v > 40000) {
       v = 40000;
     }
-    return Gateway.exec('uitest uiInput swipe ' + Math.round(x1) + ' ' + Math.round(y1) + ' '
+    return Gateway.execMarked('uitest uiInput swipe ' + Math.round(x1) + ' ' + Math.round(y1) + ' '
       + Math.round(x2) + ' ' + Math.round(y2) + ' ' + v, 15000);
   }
 
   static async keyEvent(name: string): Promise<ExecResult> {
-    return Gateway.exec('uitest uiInput keyEvent ' + name, 15000);
+    return Gateway.execMarked('uitest uiInput keyEvent ' + name, 15000);
   }
 
   /** 向当前获得焦点的输入框注入文本（uid 2000 通过 uitest 实现） */
   static async inputText(text: string): Promise<ExecResult> {
     const safe: string = text.split("'").join("'\\''");
-    return Gateway.exec("uitest uiInput text '" + safe + "'", 15000);
+    return Gateway.execMarked("uitest uiInput text '" + safe + "'", 15000);
   }
 
   /** 仅点亮屏幕（power-shell wakeup，非切换，比 Power 键稳） */
   static async wake(): Promise<ExecResult> {
-    return Gateway.exec('power-shell wakeup 2>&1', 15000);
+    return Gateway.execMarked('power-shell wakeup 2>&1', 15000);
   }
 
   /** 本机保存的锁屏 PIN：只在本进程内使用，任何 API 入参都不接受 PIN */
@@ -440,17 +498,17 @@ export class Gateway {
 
   /** 单个应用的完整 bundle 信息（bm dump -n），含权限、UID、主 Ability */
   static async appDetail(bundle: string): Promise<ExecResult> {
-    return Gateway.execMarked('bm dump -n "' + bundle + '" 2>&1', 30000);
+    return Gateway.execMarked('bm dump -n ' + Gateway.q(bundle) + ' 2>&1', 30000);
   }
 
   /** 安装 HAP（必须已签名；replace=true 覆盖安装） */
   static async install(path: string, replace: boolean): Promise<ExecResult> {
-    return Gateway.exec('bm install ' + (replace ? '-r ' : '') + '-p ' + Gateway.q(path) + ' 2>&1', 60000);
+    return Gateway.execMarked('bm install ' + (replace ? '-r ' : '') + '-p ' + Gateway.q(path) + ' 2>&1', 60000);
   }
 
   /** 强停应用（kill -9 对非本 uid 进程无效，这条才管用） */
   static async forceStop(bundle: string): Promise<ExecResult> {
-    return Gateway.exec('aa force-stop ' + Gateway.q(bundle) + ' 2>&1', 15000);
+    return Gateway.execMarked('aa force-stop ' + Gateway.q(bundle) + ' 2>&1', 15000);
   }
 
   /** 系统参数里 uid 2000 可读的那几个 */
@@ -477,7 +535,7 @@ export class Gateway {
   /** 清指定应用的缓存（mode=data 时才清数据，默认只清缓存） */
   static async cleanBundle(bundle: string, mode: string): Promise<ExecResult> {
     const flag: string = mode === 'data' ? '-d' : '-c';
-    return Gateway.exec('bm clean -n ' + Gateway.q(bundle) + ' ' + flag + ' 2>&1', 30000);
+    return Gateway.execMarked('bm clean -n ' + Gateway.q(bundle) + ' ' + flag + ' 2>&1', 30000);
   }
 
   /** 系统事件历史（hisysevent）：可查崩溃、性能、安全、行为四类 */
@@ -652,19 +710,19 @@ export class Gateway {
   }
 
   static async writeFile(path: string, content: string): Promise<ExecResult> {
-    return Gateway.exec('printf %s ' + Gateway.q(content) + ' > ' + Gateway.q(path) + ' 2>&1', 20000);
+    return Gateway.execMarked('printf %s ' + Gateway.q(content) + ' > ' + Gateway.q(path) + ' 2>&1', 20000);
   }
 
   static async removeFile(path: string): Promise<ExecResult> {
-    return Gateway.exec('rm -f ' + Gateway.q(path) + ' 2>&1', 10000);
+    return Gateway.execMarked('rm -f ' + Gateway.q(path) + ' 2>&1', 10000);
   }
 
   static async killProcess(pid: number): Promise<ExecResult> {
-    return Gateway.exec('kill -9 ' + pid + ' 2>&1', 15000);
+    return Gateway.execMarked('kill -9 ' + pid + ' 2>&1', 15000);
   }
 
   static async uninstall(bundle: string): Promise<ExecResult> {
-    return Gateway.exec('bm uninstall -n ' + Gateway.q(bundle) + ' 2>&1', 30000);
+    return Gateway.execMarked('bm uninstall -n ' + Gateway.q(bundle) + ' 2>&1', 30000);
   }
 
   static async startApp(bundle: string): Promise<ExecResult> {
@@ -686,7 +744,7 @@ export class Gateway {
     if (ab.length === 0) {
       ab = 'EntryAbility';
     }
-    return Gateway.exec('aa start -a ' + ab + ' -b ' + Gateway.q(bundle) + ' 2>&1', 20000);
+    return Gateway.execMarked('aa start -a ' + ab + ' -b ' + Gateway.q(bundle) + ' 2>&1', 20000);
   }
 
   static async appList(): Promise<ExecResult> {

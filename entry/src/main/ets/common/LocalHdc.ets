@@ -50,6 +50,8 @@ interface TcpReply {
   fields: PbField[];
   raw: string;
   bin: Uint8Array;
+  chn: number;
+  cmd: number;
 }
 
 function lu(m: string): void {
@@ -71,7 +73,7 @@ function varintBytes(v: number): Uint8Array {
   let n: number = v;
   while (true) {
     let b: number = n & 0x7F;
-    n = n >> 7;
+    n = n >>> 7;
     if (n !== 0) {
       out.push(b | 0x80);
     } else {
@@ -272,6 +274,10 @@ function frameText(rep: TcpReply): string {
       if (!f.isBin && f.str.length > 0) {
         t += f.str;
       }
+    }
+    // 纯 varint 控制帧（如 0x08 <chn>）不要回落到 raw，否则 chn>=32 时会漏出 ASCII 字符前缀
+    if (t.length === 0 && rep.fields.length > 0) {
+      return '';
     }
   }
   if (t.length === 0) {
@@ -486,6 +492,8 @@ export class LocalHdc {
   private static skipPorts: number[] = [];
   /** 单飞：同一时刻只允许一次握手，避免两条请求同时建连把 rx 冲掉 */
   private static connecting: Promise<boolean> | null = null;
+  /** 中止序号：每次 abort() 递增，让在途 discover/auth/rawExec 立即退出 */
+  private static abortSeq: number = 0;
 
   private static async getPrefs(ctx: common.Context): Promise<preferences.Preferences> {
     return await preferences.getPreferences(ctx, PREFS);
@@ -614,7 +622,8 @@ export class LocalHdc {
     if (!ok) {
       // 底层 connect 可能还在后台跑，close 尽力而为；关不掉也不会污染后续扫描
       try {
-        sock.close();
+        // [DSH-FIX-P06] close() 返回 Promise，加 .catch 避免未捕获 rejection
+        sock.close().catch(() => {});
       } catch (e2) {
       }
       return null;
@@ -668,6 +677,7 @@ export class LocalHdc {
 
   /** 找 hdcd 端口：已知端口 -> 缓存端口 -> /proc -> 扫临时端口段；每条命中都先 hello 验证 */
   static async discover(ctx: common.Context, fast: boolean): Promise<socket.TCPSocket | null> {
+    const mySeq: number = LocalHdc.abortSeq;
     const cand: number[] = [];
     if (LocalHdc.manualPort > 0) {
       cand.push(LocalHdc.manualPort);
@@ -686,10 +696,22 @@ export class LocalHdc {
     }
     LocalHdc.phase = '尝试候选端口 ' + String(cand.length) + ' 个';
     for (let i = 0; i < cand.length; i++) {
+      if (mySeq !== LocalHdc.abortSeq) {
+        LocalHdc.phase = '连接已中止';
+        return null;
+      }
       if (LocalHdc.skipPorts.indexOf(cand[i]) >= 0) {
         continue;
       }
       const sock: socket.TCPSocket | null = await LocalHdc.makeSocket(cand[i], 1500);
+      if (mySeq !== LocalHdc.abortSeq) {
+        if (sock !== null) {
+          // [DSH-FIX-P06] close() 返回 Promise，加 .catch 避免未捕获 rejection
+          try { sock.close().catch(() => {}); } catch (e) {}
+        }
+        LocalHdc.phase = '连接已中止';
+        return null;
+      }
       if (sock !== null) {
         if (await LocalHdc.adoptAndProbe(sock, cand[i])) {
           await LocalHdc.savePort(ctx, cand[i]);
@@ -721,6 +743,10 @@ export class LocalHdc {
       const LO: number = ranges[ri][0];
       const HI: number = ranges[ri][1];
       for (let base = LO; base < HI; base += STEP) {
+        if (mySeq !== LocalHdc.abortSeq) {
+          LocalHdc.phase = '连接已中止';
+          return null;
+        }
         if (Date.now() - t0 > DEADLINE_MS) {
           LocalHdc.phase = '扫描超时 ' + String(Math.round(DEADLINE_MS / 1000)) +
             ' 秒未找到，可在概览页手动填端口';
@@ -745,9 +771,10 @@ export class LocalHdc {
             if (all[i] === null) {
               continue;
             }
-            if (LocalHdc.skipPorts.indexOf(candP) >= 0) {
+            if (mySeq !== LocalHdc.abortSeq || LocalHdc.skipPorts.indexOf(candP) >= 0) {
               try {
-                (all[i] as socket.TCPSocket).close();
+                // [DSH-FIX-P06] close() 返回 Promise，加 .catch 避免未捕获 rejection
+                (all[i] as socket.TCPSocket).close().catch(() => {});
               } catch (e) {
               }
               continue;
@@ -757,10 +784,30 @@ export class LocalHdc {
           }
         } catch (e) {
         }
+        // [DSH-FIX-P05] 统一关闭未被采用的候选 socket，避免多端口命中或 abort 时泄漏
+        const closeRest = (fromIdx: number): void => {
+          for (let m = fromIdx; m < hits.length; m++) {
+            try {
+              hits[m].close().catch(() => {});
+            } catch (e) {
+            }
+          }
+        };
+        if (mySeq !== LocalHdc.abortSeq) {
+          closeRest(0);
+          LocalHdc.phase = '连接已中止';
+          return null;
+        }
         // 本段内逐个验证：本机其它服务也会接受 connect，只有 hello 通过才是 hdcd
         for (let j = 0; j < hits.length; j++) {
+          if (mySeq !== LocalHdc.abortSeq) {
+            closeRest(j);
+            LocalHdc.phase = '连接已中止';
+            return null;
+          }
           const ok: boolean = await LocalHdc.adoptAndProbe(hits[j], hitPorts[j]);
           if (ok) {
+            closeRest(j + 1);
             await LocalHdc.savePort(ctx, hitPorts[j]);
             return LocalHdc.tcp;
           }
@@ -819,8 +866,20 @@ export class LocalHdc {
     const end: number = Date.now() + timeoutMs;
     while (true) {
       if (LocalHdc.rxLen >= 11) {
-        const protoLen: number = LocalHdc.rx[6] + (LocalHdc.rx[7] << 8);
-        const payLen: number = (LocalHdc.rx[9] << 8) + LocalHdc.rx[10];
+        if (LocalHdc.rx[0] !== 0x48 || LocalHdc.rx[1] !== 0x57) {
+          lu('帧头魔数异常，重置连接');
+          LocalHdc.close();
+          return null;
+        }
+        // PayloadHead: headSize(uint16 BE @ 5..6), dataSize(uint32 BE @ 7..10)
+        const protoLen: number = (LocalHdc.rx[5] << 8) + LocalHdc.rx[6];
+        const payLen: number = ((LocalHdc.rx[7] << 24) >>> 0) + (LocalHdc.rx[8] << 16) +
+          (LocalHdc.rx[9] << 8) + LocalHdc.rx[10];
+        if (protoLen > 65535 || payLen > 16 * 1024 * 1024) {
+          lu('帧长度异常 proto=' + String(protoLen) + ' pay=' + String(payLen));
+          LocalHdc.close();
+          return null;
+        }
         const total: number = 11 + protoLen + payLen;
         if (LocalHdc.rxLen >= total) {
           const frame: Uint8Array = LocalHdc.rx.subarray(0, total).slice(0);
@@ -830,6 +889,9 @@ export class LocalHdc {
             LocalHdc.rx.copyWithin(0, total, LocalHdc.rxLen);
           }
           LocalHdc.rxLen = rest;
+          const protoFields: PbField[] = protoLen > 0 ? parsePb(frame, 11, 11 + protoLen) : [];
+          const frameChn: number = fieldNum(protoFields, 1);
+          const frameCmd: number = fieldNum(protoFields, 2);
           const fields: PbField[] = parsePb(frame, 11 + protoLen, total);
           const dec = new util.TextDecoder();
           let raw: string = '';
@@ -838,7 +900,13 @@ export class LocalHdc {
           } catch (e) {
             raw = '';
           }
-          const rep: TcpReply = { fields: fields, raw: raw, bin: frame.slice(11 + protoLen, total) };
+          const rep: TcpReply = {
+            fields: fields,
+            raw: raw,
+            bin: frame.slice(11 + protoLen, total),
+            chn: frameChn,
+            cmd: frameCmd
+          };
           return rep;
         }
       }
@@ -935,13 +1003,7 @@ export class LocalHdc {
       LocalHdc.alive = true;
     }
     lu('端口 ' + String(LocalHdc.port) + ' 已通过 hello 验证，开始鉴权');
-    try {
-      return await LocalHdc.authFlow();
-    } finally {
-      if (!LocalHdc.alive) {
-        LocalHdc.skipPorts.push(LocalHdc.port);
-      }
-    }
+    return await LocalHdc.authFlow();
   }
 
   /** hello 探测：发 hello 帧并等第一帧；能收到 hdcd 的握手横幅才算这个端口上是 hdcd */
@@ -971,6 +1033,7 @@ export class LocalHdc {
   }
 
   private static async authFlow(): Promise<boolean> {
+    const mySeq: number = LocalHdc.abortSeq;
     // 鉴权请求
     LocalHdc.phase = '等待设备授权';
     let step: string = 'read-pem';
@@ -998,7 +1061,13 @@ export class LocalHdc {
     let sawUnauth: boolean = false;
     const endA: number = Date.now() + 40000;
     while (Date.now() < endA) {
+      if (mySeq !== LocalHdc.abortSeq) {
+        return false;
+      }
       const rep: TcpReply | null = await LocalHdc.readFrame(6000);
+      if (mySeq !== LocalHdc.abortSeq) {
+        return false;
+      }
       if (rep === null) {
         if (LocalHdc.alive) {
           continue;      // 只是等弹窗，连接还在
@@ -1043,7 +1112,13 @@ export class LocalHdc {
     LocalHdc.phase = '等待鉴权结果';
     const endB: number = Date.now() + 12000;
     while (Date.now() < endB) {
+      if (mySeq !== LocalHdc.abortSeq) {
+        return false;
+      }
       const rep: TcpReply | null = await LocalHdc.readFrame(6000);
+      if (mySeq !== LocalHdc.abortSeq) {
+        return false;
+      }
       if (rep === null) {
         break;
       }
@@ -1119,7 +1194,8 @@ export class LocalHdc {
   static close(): void {
     if (LocalHdc.tcp !== null) {
       try {
-        LocalHdc.tcp.close();
+        // [DSH-FIX-P06] close() 返回 Promise，加 .catch 避免未捕获 rejection
+        LocalHdc.tcp.close().catch(() => {});
       } catch (e) {
       }
     }
@@ -1128,9 +1204,22 @@ export class LocalHdc {
     LocalHdc.resetRx();
   }
 
+  /** [SP-FIX-ABORT] 网关超时时强制中断：递增中止序号 + 关连接 + 清掉单飞建连标记 + 清空接收缓冲。
+   * 让在途 discover/auth/rawExec 立即退出，不再空等或阻塞串行锁。 */
+  static abort(): void {
+    LocalHdc.abortSeq++;
+    LocalHdc.connecting = null;
+    LocalHdc.close();
+    LocalHdc.skipPorts = [];
+  }
+
   /** 在已鉴权连接上执行一条 shell 命令；endMark 非空时收到该标记立即结束，不必空等 */
-  static async rawExec(cmd: string, timeout: number, endMark: string = ''): Promise<string> {
+  static async rawExec(cmd: string, timeout: number, endMark: string = '', seq: number = -1): Promise<string> {
+    const mySeq: number = seq >= 0 ? seq : LocalHdc.abortSeq;
     LocalHdc.chn++;
+    if (LocalHdc.chn > 1000000) {
+      LocalHdc.chn = 1;
+    }
     const chn: number = LocalHdc.chn;
     await LocalHdc.send(buildFrame(1001, encodeUtf8(cmd), chn));
     const parts: string[] = [];
@@ -1142,16 +1231,33 @@ export class LocalHdc {
     let hitMark: boolean = false;
     // 小输出用短空闲窗口，避免每条命令都白等 2.5 秒；大输出放宽，防止截断
     while (Date.now() < end) {
+      if (mySeq !== LocalHdc.abortSeq) {
+        throw new Error('hdcd 请求已中止');
+      }
       const rep: TcpReply | null = await LocalHdc.readFrame(endMark.length > 0 ? 150 : 250);
+      if (mySeq !== LocalHdc.abortSeq) {
+        throw new Error('hdcd 请求已中止');
+      }
       const idleLimit: number = parts.length > 64 ? 2500 : 700;
       if (rep === null) {
+        if (!LocalHdc.alive) {
+          if (parts.length === 0) {
+            throw new Error('hdcd 连接已断开');
+          }
+          break;
+        }
         idleMs += endMark.length > 0 ? 150 : 250;
-        if (parts.length > 0 && idleMs >= idleLimit) {
+        // [DSH-FIX-P04] 传入 endMark 时禁止 idleLimit 早退，必须等待 endMark 命中、断连或总超时
+        if (endMark.length === 0 && parts.length > 0 && idleMs >= idleLimit) {
           break;
         }
         if (idleMs >= timeout) {
           break;
         }
+        continue;
+      }
+      if (rep.chn > 0 && rep.chn !== chn) {
+        // 丢弃旧 channel 残留帧，防止串话
         continue;
       }
       idleMs = 0;
@@ -1161,10 +1267,14 @@ export class LocalHdc {
       if (rep.raw === '\x01' || rep.raw === '$') {
         continue;
       }
+      const txt: string = frameText(rep);
+      if (txt.length === 0) {
+        continue;
+      }
       frames++;
       rawBytes += rep.raw.length;
       // 字符串拼接改数组，避免几百 KB 输出时 O(n²) 拷贝
-      parts.push(frameText(rep));
+      parts.push(txt);
       if (endMark.length > 0) {
         const probe: string = tail + parts[parts.length - 1];
         if (probe.indexOf(endMark) >= 0) {
@@ -1173,6 +1283,9 @@ export class LocalHdc {
         }
         tail = probe.length > 64 ? probe.substring(probe.length - 64) : probe;
       }
+    }
+    if (endMark.length > 0 && !hitMark && Date.now() >= end) {
+      throw new Error('命令执行超时');
     }
     let out: string = parts.join('');
     const mu: number = endMark.length > 0 ? out.indexOf(endMark) : -1;
@@ -1189,6 +1302,7 @@ export class LocalHdc {
   static async exec(ctx: common.Context, cmd: string, timeout: number,
                     endMark: string = ''): Promise<string> {
     const release: () => void = await LocalHdc.acquireLock();
+    const mySeq: number = LocalHdc.abortSeq;
     try {
       if (!LocalHdc.isAlive()) {
         const ok: boolean = await LocalHdc.connect(ctx, true);
@@ -1197,17 +1311,23 @@ export class LocalHdc {
         }
       }
       try {
-        return await LocalHdc.rawExec(cmd, timeout, endMark);
+        return await LocalHdc.rawExec(cmd, timeout, endMark, mySeq);
       } catch (e) {
-        // 设备侧把会话断了（hdcd 重启/休眠回收）：关掉重连一次再发
+        if (mySeq !== LocalHdc.abortSeq) {
+          throw new Error((e as Error).message);
+        }
         const m: string = (e as Error).message;
+        if (m.indexOf('超时') >= 0 && LocalHdc.isAlive()) {
+          throw new Error(m);
+        }
+        // 设备侧把会话断了（hdcd 重启/休眠回收）：关掉重连一次再发
         lu('exec 异常，尝试重连: ' + m);
         LocalHdc.close();
         const ok2: boolean = await LocalHdc.connect(ctx, true);
         if (!ok2) {
           throw new Error(LocalHdc.lastError);
         }
-        return await LocalHdc.rawExec(cmd, timeout, endMark);
+        return await LocalHdc.rawExec(cmd, timeout, endMark, mySeq);
       }
     } finally {
       release();

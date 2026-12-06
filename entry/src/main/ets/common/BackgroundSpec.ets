@@ -43,6 +43,7 @@ export class ApiConfig {
   apiPort: number = 18790;
   token: string = '';
   apiShell: boolean = false;
+  listenAll: boolean = false;
   updatedAt: number = 0;
 }
 

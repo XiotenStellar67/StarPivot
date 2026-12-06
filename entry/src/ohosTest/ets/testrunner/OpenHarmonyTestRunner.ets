@@ -8,7 +8,7 @@ import { BackgroundStatus } from '../../../main/ets/common/BackgroundSpec';
  * 后台会话的入口（entry_test 模块的测试运行器）。
  *
  * 由设备侧 shell 的
- *   aa test -b com.starpivot.xs -m entry_test -s unittest OpenHarmonyTestRunner -s mode worker
+ *   aa test -b com.starpivot.hdctool.xs -m entry_test -s unittest OpenHarmonyTestRunner -s mode worker
  * 拉起。文件名与类名必须一致 —— `-s unittest` 就是按类名找的。
  *
  * 支持的模式（`-s mode <x>`）：

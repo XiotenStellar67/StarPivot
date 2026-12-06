@@ -3,9 +3,11 @@ entry/build/
 build/
 .hvigor/
 oh_modules/
+node_modules/
 .preview/
 .idea/
 dist/
+.ohos/
 
 # 本机配置与签名材料（切勿提交）
 local.properties
@@ -13,11 +15,19 @@ signing/
 *.p12
 *.p7b
 *.cer
+*.csr
 *.hap
 *.hsp
+tools/probe-profile.py
+release/_sign-probe/
+release/*.hap
 
-# 日志与临时文件
+# 日志、临时文件与 AI 审查中间报告
 *.log
 build.log
+.dsh-*.md
+.verify-*.md
+.final-*.md
+.crosscheck-*.md
 Thumbs.db
 .DS_Store

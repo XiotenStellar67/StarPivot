@@ -19,7 +19,7 @@ embed-worker —— 把 ohosTest 构建出来的工作模块 HAP 内嵌进主模
   python3 tools/embed-worker.py \
       --main entry/build/default/outputs/default/entry-default-unsigned.hap \
       --worker entry/build/default/outputs/ohosTest/entry-ohosTest-unsigned.hap \
-      --bundle com.starpivot.xs --module entry_test --version-code 1002001 \
+      --bundle com.starpivot.hdctool.xs --module entry_test --version-code 1002001 \
       --out entry/build/default/outputs/default/entry-default-unsigned.hap
 """
 

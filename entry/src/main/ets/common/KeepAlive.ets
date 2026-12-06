@@ -7,14 +7,15 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 /**
  * 后台保活：向系统申请「长时任务」（Continuous Task）。
  *
- * 依次尝试三种类型，谁先成功就用谁：
- *  1. taskKeeping   —— 计算类保活。PC / 2in1 原生可用；平板、手机属受限类型，
- *                      需要 ACL 权限 KEEP_BACKGROUND_RUNNING_SYSTEM，普通应用拿不到，会失败。
- *  2. location      —— 定位类。需要用户在弹窗里授权定位（模糊或精确），
- *                      授权后平板也能稳定拿到长时任务。星枢本身不用定位，
- *                      只订阅定位事件维持任务，坐标不保存、不上传、不写日志。
- *  3. dataTransfer  —— 数据传输类。不需要额外授权，但系统要求持续有进展，
- *                      超过 10 分钟无更新会被撤销，所以每 4 分钟刷新一次。
+ * 当前实际按 MODES 顺序依次尝试三种类型，谁先成功就用谁：
+ *  1. multiDeviceConnection —— 多设备连接类保活，无需定位权限。
+ *  2. dataTransfer          —— 数据传输类。不需要额外授权，但系统要求持续有进展，
+ *                              超过 10 分钟无更新会被撤销，所以每 4 分钟刷新一次。
+ *  3. taskKeeping           —— 计算类保活。PC / 2in1 原生可用；平板、手机属受限类型，
+ *                              需要 ACL 权限 KEEP_BACKGROUND_RUNNING_SYSTEM，普通应用拿不到，会失败。
+ *
+ * 注：早期版本曾使用 location 类型，但自 1.2.7.17 起已从 MODES 中移除（实测会挂起不返回，
+ * 且不应为保活申请定位权限）；下方 startLocWatch/stopLocWatch 为历史保留的未调用方法。
  *
  * 申请成功后通知栏会出现一条无提示音的常驻通知（长时任务的强制要求，点它回应用）。
  */

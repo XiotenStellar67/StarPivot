@@ -49,7 +49,8 @@ const WORKER_LOG: string = '/data/local/tmp/starpivot-worker.log';
  * 可交互窗口 —— 用户在最近任务里看到的那张卡，是主应用自己的 mission，可以放心划掉，
  * 划掉它不会把 worker 带走（worker 不在主应用的任务栈里）。
  */
-const WORKER_WAIT: number = 8;
+// [DSH-FIX-P02] 恢复为 MAX_RUN_SECONDS，避免 aa test 在 HeadlessWorker 初始化/长期驻留期间提前超时杀进程
+const WORKER_WAIT: number = MAX_RUN_SECONDS;
 
 export class LaunchResult {
   installed: boolean = false;
@@ -68,8 +69,9 @@ export class BackgroundHost {
     this.installer = new WorkerInstaller(ctx);
   }
 
+  // [DSH-FIX-P01] 统一使用 base 级 ApplicationContext.filesDir，与 HeadlessWorker 的 delegator.getAppContext().filesDir 对齐
   private dir(): string {
-    return this.ctx.filesDir;
+    return this.ctx.getApplicationContext().filesDir;
   }
 
   private statusPath(): string {
@@ -236,7 +238,7 @@ export class BackgroundHost {
     // "start the test process"。它接受一个 token：
     //     <bundle>@<pid>@<uid>@<n>
     // 调用后系统会拉起一个独立进程：
-    //     shell  44139  1  uitest start-daemon com.starpivot.xs@43387@20020427@1
+    //     shell  44139  1  uitest start-daemon com.starpivot.hdctool.xs@43387@20020427@1
     // 注意 PPID=1 且属 shell uid —— 它不在应用的任务栈里，也不挂在 aa test 下面。
     // 有了它，worker 里的 Driver.create() 才能连上 apiCaller；
     // 没有它，Driver.create() 每次都卡满 5 秒然后抛 17000006 ipc connection is dead。
@@ -251,7 +253,8 @@ export class BackgroundHost {
       'aa test -b ' + bundle + ' -m ' + WORKER_MODULE +
       ' -s unittest ' + WORKER_RUNNER +
       ' -s mode ' + WORKER_MODE +
-      ' -s seconds ' + seconds + ' -w ' + WORKER_WAIT + ' >/dev/null 2>&1 & ' +
+      // [DSH-FIX-P02] 记录 aa test 后台 PID 供 wait $AA 使用
+      ' -s seconds ' + seconds + ' -w ' + WORKER_WAIT + ' >/dev/null 2>&1 & AA=$!; ' +
       // 等 aa test 自己走完 -w 那 8 秒。关键认知：uitest start-daemon 不是我们
       // 手动拉起来的，而是 aa test 在 -w 到期、命令收尾时自动接管的——
       // 轻启的命令里根本没有 uitest 这一行，它那个 daemon 是框架自己起的
@@ -260,8 +263,9 @@ export class BackgroundHost {
       // 之前手动 uitest start-daemon 能成功、自动却不行，就是因为压根没走到那一步。
       'wait $AA; ' +
       'echo SP_TEST_FINISHED; ' +
+      // [DSH-FIX-P02] worker 声明了 process=":worker"，进程名为 <bundle>:worker
       // 兜底：万一框架没接管（不同版本行为可能不同），再手动补一次。
-      'W=$(pidof ' + bundle + '); ' +
+      'W=$(pidof ' + bundle + ':worker 2>/dev/null); [ -n "$W" ] || W=$(pidof ' + bundle + ' 2>/dev/null); ' +
       'U=$(ps -o uid -p $W 2>/dev/null | tail -1); ' +
       'if [ -n "$W" ] && [ -n "$U" ]; then ' +
       'if ps -ef 2>/dev/null | grep -q "uitest start-daemon ' + bundle + '"; then ' +
@@ -278,9 +282,9 @@ export class BackgroundHost {
       const info: bundleManager.BundleInfo =
         bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
       const n: string = info.name;
-      return n !== undefined && n !== null && n.length > 0 ? n : 'com.starpivot.xs';
+      return n !== undefined && n !== null && n.length > 0 ? n : 'com.starpivot.hdctool.xs';
     } catch (e) {
-      return 'com.starpivot.xs';
+      return 'com.starpivot.hdctool.xs';
     }
   }
 }

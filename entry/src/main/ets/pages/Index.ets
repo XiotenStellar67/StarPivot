@@ -108,9 +108,14 @@ const ACC_PRESETS: AccPreset[] = [
   { name: '橙红', color: '#FF8A4C' }
 ];
 
-/** 一级导航：0 概览 / 1-7 功能子页 / 8 接口 / 9 关于。宽屏走左侧栏全列，窄屏走底栏前四组 */
-const NAV_LABELS: string[] = ['概览', '终端', '后台', '接口', '关于'];
-const NAV_SUBS: string[] = ['连接与保活', 'shell 终端', 'HTTP 网关', '版本与作者'];
+/** 一级导航：0 概览 / 1 终端 / 2 后台 / 3 AI 指南 / 4 接口 / 5 关于 */
+const NAV_LABELS: string[] = ['概览', '终端', '后台', 'AI 指南', '接口', '关于'];
+const GUIDE_ENDPOINTS: string[] = [
+  '/v1/ping', '/v1/capabilities', '/v1/shell (默认关)', '/v1/screen/capture', '/v1/screen/tap',
+  '/v1/screen/swipe', '/v1/screen/key', '/v1/screen/text', '/v1/ui/dump',
+  '/v1/file/list', '/v1/file/read', '/v1/file/write', '/v1/app/list',
+  '/v1/app/start', '/v1/app/stop'
+];
 
 function applyThemeColors(bgIdx: number, accIdx: number): void {
   const bp: BgPreset = BG_PRESETS[bgIdx >= 0 && bgIdx < BG_PRESETS.length ? bgIdx : 0];
@@ -262,6 +267,10 @@ struct Index {
   @State linkBusy: boolean = false;
   /** /v1/shell 是否对第三方应用开放，默认关；开关状态持久化 */
   @State shellOn: boolean = false;
+  /** 监听地址开关：false=127.0.0.1（默认），true=0.0.0.0（允许局域网/容器访问） */
+  @State listenAll: boolean = false;
+  /** 运行中切换了 listenAll，等待重启网关生效 */
+  @State listenDirty: boolean = false;
   @State keepOn: boolean = false;
   /** 加强后台：看门狗 + 应用恢复 */
   @State strongOn: boolean = false;
@@ -275,6 +284,8 @@ struct Index {
   @State apiMsg: string = '';
 
   @State pinText: string = '';
+  /** 本机 preferences 是否已存解锁 PIN（/v1/screen/unlock 只认这里） */
+  @State pinSaved: boolean = false;
   @State unlockDelay: string = '800';
   @State unlockGap: string = '300';
   @State unlockMsg: string = '';
@@ -314,6 +325,7 @@ struct Index {
     this.initBackground();
     try {
       const hostCtx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      this.api.setContext(hostCtx);
       Gateway.init(hostCtx);
       const store = preferences.getPreferencesSync(hostCtx, { name: 'starpivot' });
       this.connMode = store.getSync('connMode', 'auto') as string;
@@ -383,12 +395,13 @@ struct Index {
       const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
       window.getLastWindow(ctx).then((w: window.Window) => {
         w.setWindowBackgroundColor(BG);
+        // [DSH-FIX-P06] 兜底异步 Promise rejection
         w.setWindowSystemBarProperties({
           statusBarColor: BG,
           statusBarContentColor: TEXT,
           navigationBarColor: BG,
           navigationBarContentColor: TEXT
-        });
+        }).catch(() => {});
         w.setWindowLayoutFullScreen(true).then(() => {
           const fs: boolean = w.getWindowProperties().isLayoutFullScreen;
           if (fs) {
@@ -397,7 +410,7 @@ struct Index {
               statusBarContentColor: TEXT,
               navigationBarColor: '#00000000',
               navigationBarContentColor: TEXT
-            });
+            }).catch(() => {});
           }
           this.readInsets(w);
           this.fillWinDbg(w, fs);
@@ -640,11 +653,34 @@ private async doBgInstall(): Promise<void> {
     try {
       const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const store = preferences.getPreferencesSync(ctx, { name: 'starpivot' });
-      this.pinText = store.getSync('unlockPin', '') as string;
+      const p = store.getSync('unlockPin', '') as string;
+      this.pinText = p;
+      this.pinSaved = p.length > 0;
       this.unlockDelay = '' + (store.getSync('unlockDelay', 800) as number);
       this.unlockGap = '' + (store.getSync('unlockGap', 300) as number);
       this.offFirst = store.getSync('unlockOffFirst', false) as boolean;
     } catch (e) {
+    }
+  }
+
+  /** 只存 PIN：/v1/screen/unlock 的唯一数据来源，不接受请求体传入 */
+  private savePin(): void {
+    const v: string = this.pinText.trim();
+    try {
+      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const store = preferences.getPreferencesSync(ctx, { name: 'starpivot' });
+      store.putSync('unlockPin', v);
+      store.flush();
+      this.pinSaved = v.length > 0;
+      if (v.length > 0) {
+        this.toast('解锁 PIN 已保存（仅存本机 preferences）');
+        this.log('解锁 PIN 已写入 preferences: unlockPin');
+      } else {
+        this.toast('解锁 PIN 已清空，/v1/screen/unlock 将不可用');
+        this.log('解锁 PIN 已清空');
+      }
+    } catch (e) {
+      this.toast('保存失败：' + e);
     }
   }
 
@@ -808,10 +844,12 @@ private async doBgInstall(): Promise<void> {
       // 2) 网关进程没了 → 重新起
       if (this.apiOn && !this.api.isRunning) {
         try {
-          await this.api.start(this.num(this.apiPort, 18790), this.token);
+          this.api.setListenAll(this.listenAll);
+          await this.api.start(this.num(this.apiPort, 18790), this.token, this.listenAll);
           this.api.setShell(this.shellOn);
+          this.listenDirty = false;
           this.apiMsg = '看门狗已重启网关';
-          this.log('看门狗：网关已重新启动（:' + this.apiPort + '）');
+          this.log('看门狗：网关已重新启动（' + this.api.getListenAddress() + ':' + this.apiPort + '）');
         } catch (e) {
           this.apiMsg = '看门狗重启网关失败：' + e;
           this.log(this.apiMsg);
@@ -990,7 +1028,7 @@ private async doBgInstall(): Promise<void> {
         continue;
       }
       total++;
-      if (tk[5].startsWith('com.starpivot.xs')) {
+      if (tk[5].startsWith('com.starpivot.hdctool.xs')) {
         own++;
       } else {
         other++;
@@ -1248,7 +1286,7 @@ private async doBgInstall(): Promise<void> {
     this.saveUiCfg();
   }
 
-  /** 一级导航当前位置：0 概览 / 1 功能（终端）/ 2 接口 / 3 关于 */
+  /** 一级导航当前位置：0 概览 / 1 终端 / 2 后台 / 3 AI 指南 / 4 接口 / 5 关于 */
   private navIndex(): number {
     return this.curTab;
   }
@@ -1259,7 +1297,7 @@ private async doBgInstall(): Promise<void> {
 
   /** 侧栏、底栏、概览快捷卡共用同一个入口，避免三处各写一套状态 */
   private goto(n: number): void {
-    if (n >= 0 && n <= 4) {
+    if (n >= 0 && n <= 5) {
       this.switchTab(n);
     }
   }
@@ -1270,7 +1308,7 @@ private async doBgInstall(): Promise<void> {
    * 手感上就是「点了没反应」。现在没有前置等待，动画只做视觉衔接。
    */
   private switchTab(i: number): void {
-    if (i === this.curTab) {
+    if (i < 0 || i > 5 || i === this.curTab) {
       return;
     }
     this.curTab = i;
@@ -1374,6 +1412,9 @@ private async doBgInstall(): Promise<void> {
       // 默认关闭：shell 是权限最大的一条端点，必须由用户显式打开
       this.shellOn = store.getSync('apiShell', false) as boolean;
       this.api.setShell(this.shellOn);
+      // 默认关闭：仅绑定 127.0.0.1；打开后绑定 0.0.0.0
+      this.listenAll = store.getSync('listenAll', false) as boolean;
+      this.api.setListenAll(this.listenAll);
       if (wasOn) {
         this.toggleApi(true);
       }
@@ -1397,6 +1438,7 @@ private async doBgInstall(): Promise<void> {
       cfg.apiPort = portNum;
       cfg.token = this.token;
       cfg.apiShell = this.shellOn;
+      cfg.listenAll = this.listenAll;
       cfg.updatedAt = Date.now();
       const json: string = JSON.stringify(cfg);
       // UIAbilityContext.filesDir 是**模块级**（haps/entry/files），
@@ -1418,6 +1460,7 @@ private async doBgInstall(): Promise<void> {
       store.putSync('apiOn', on);
       store.putSync('apiPort', portNum);
       store.putSync('apiShell', this.shellOn);
+      store.putSync('listenAll', this.listenAll);
       await store.flush();
     } catch (e) {
       this.log('写 preferences 失败：' + (e as Error).message);
@@ -1587,11 +1630,14 @@ private async doBgInstall(): Promise<void> {
     if (this.apiOn) {
       await this.api.stop();
       try {
-        await this.api.start(this.num(this.apiPort, 18790), this.token);
+        this.api.setListenAll(this.listenAll);
+        await this.api.start(this.num(this.apiPort, 18790), this.token, this.listenAll);
         this.api.setShell(this.shellOn);
         this.apiOn = true;
+        this.listenDirty = false;
         await this.saveApi(true);
-        this.toast('端口已应用：网关 ' + this.num(this.apiPort, 18790) + ' · hdcd ' + (mp > 0 ? mp : '自动'));
+        this.toast('端口已应用：网关 ' + this.api.getListenAddress() + ':' + this.num(this.apiPort, 18790)
+          + ' · hdcd ' + (mp > 0 ? mp : '自动'));
       } catch (e) {
         this.apiOn = false;
         await this.saveApi(false);
@@ -2339,12 +2385,15 @@ private async doBgInstall(): Promise<void> {
   private async toggleApi(on: boolean): Promise<void> {
     if (on) {
       try {
-        await this.api.start(this.num(this.apiPort, 18790), this.token);
+        this.api.setListenAll(this.listenAll);
+        await this.api.start(this.num(this.apiPort, 18790), this.token, this.listenAll);
         this.api.setShell(this.shellOn);
         this.apiOn = true;
+        this.listenDirty = false;
         await this.saveApi(true);
       } catch (e) {
         this.apiOn = false;
+        this.listenDirty = false;
         await this.saveApi(false);
         this.log('网关启动失败: ' + JSON.stringify(e));
         this.toast('网关启动失败，端口可能被占用');
@@ -2352,7 +2401,18 @@ private async doBgInstall(): Promise<void> {
     } else {
       await this.api.stop();
       this.apiOn = false;
+      this.listenDirty = false;
       this.saveApi(false);
+    }
+  }
+
+  private async restartApi(): Promise<void> {
+    if (this.apiOn) {
+      await this.api.stop();
+    }
+    await this.toggleApi(true);
+    if (this.apiOn) {
+      this.toast('网关已重启，当前监听 ' + this.api.getListenAddress() + ':' + this.num(this.apiPort, 18790));
     }
   }
 
@@ -2380,6 +2440,62 @@ private async doBgInstall(): Promise<void> {
     } catch (e) {
       this.toast('复制失败');
     }
+  }
+
+  private guidePort(): number {
+    return this.num(this.apiPort, 18790);
+  }
+
+  private guideArkTsCode(): string {
+    const port: number = this.guidePort();
+    return "import { http } from '@kit.NetworkKit';\n\n"
+      + "async function checkGateway(): Promise<string> {\n"
+      + "  const req = http.createHttp();\n"
+      + "  try {\n"
+      + "    // /v1/ping 免令牌即可测通；如需调用 /v1/shell，须先在「接口」页打开开关\n"
+      + "    const res = await req.request('http://127.0.0.1:" + port + "/v1/ping', {\n"
+      + "      method: http.RequestMethod.POST,\n"
+      + "      header: {\n"
+      + "        'Content-Type': 'application/json',\n"
+      + "        'Connection': 'close',\n"
+      + "        'X-StarPivot-Token': '<在「接口」页查看>'\n"
+      + "      },\n"
+      + "      extraData: '{}',\n"
+      + "      connectTimeout: 5000,\n"
+      + "      readTimeout: 15000\n"
+      + "    });\n"
+      + "    return String(res.result);\n"
+      + "  } finally {\n"
+      + "    req.destroy();\n"
+      + "  }\n"
+      + "}";
+  }
+
+  private guideProbeCode(): string {
+    const port: number = this.guidePort();
+    return "PORT=" + port + "\n"
+      + "HOST_IP=\"\"\n"
+      + "for ip in 172.17.1.1 172.17.11.1 172.17.0.1; do\n"
+      + "  if curl -s --connect-timeout 1 \\\n"
+      + "    -H \"Connection: close\" \\\n"
+      + "    \"http://$ip:$PORT/v1/ping\" | grep -q \"ok\"; then\n"
+      + "    HOST_IP=\"$ip\"\n"
+      + "    break\n"
+      + "  fi\n"
+      + "done\n"
+      + "echo \"StarPivot host: $HOST_IP\"";
+  }
+
+  private guideAiPrompt(): string {
+    const port: number = this.guidePort();
+    return "我正在本机运行 StarPivot（星枢），它把 HDC shell 能力封装成 HTTP 接口用于操控当前鸿蒙手机。\n"
+      + "- 请先加载配套 skill：starpivot-phone-control（获取完整端点、参数与避坑规范）。\n"
+      + "- 端点地址：鸿蒙本机访问 http://127.0.0.1:" + port + "；若你在卓易通容器内运行，请先在星枢「接口」页打开「允许局域网/容器访问」开关并重启网关，再动态探测宿主机网卡 IP（Wi-Fi 172.17.1.1 / 热点 172.17.11.1 / 蜂窝 172.17.0.1），切勿写死单一 IP。\n"
+      + "- 鉴权与请求方式：全部端点均支持 POST + JSON（Content-Type: application/json）；除 /v1/ping 外均需请求头 X-StarPivot-Token: <在星枢「接口」页复制的令牌>，且每次请求必须带 Connection: close（单连接只处理一个请求；网关串行执行，请勿并发）。\n"
+      + "- 能力探测与开关：开工前先调用 /v1/capabilities 检查可用能力；仅当 caps 含 \"shell\" 时才代表 /v1/shell 已开启（默认关闭，需在「接口」页手动打开）。\n"
+      + "- 常用参数：/v1/shell 传 {\"cmd\":\"...\"}；/v1/app/list|start|stop 传 {\"bundle\":\"包名\"}（字段名是 bundle，不是 bundleName）；/v1/screen/tap 传 {\"x\":400,\"y\":800}；/v1/file/list|read|write 传 {\"path\":\"...\"}。\n"
+      + "- 权限边界：当前执行身份是 uid=2000 (shell)，不是 root。\n"
+      + "- 大响应建议：/v1/file/read 对超过 ~90KB 的文件会截断；截图、UI dump 等大数据若已开启 /v1/shell，建议在设备侧过滤或用 dd 分段读取。";
   }
 
   private async selfTestApi(): Promise<void> {
@@ -2596,6 +2712,49 @@ private async doBgInstall(): Promise<void> {
     })
   }
 
+  @Builder CenterTabItem(index: number, line1: string, line2: string) {
+    Column() {
+      Column({ space: 1 }) {
+        Text(line1)
+          .fontSize(fsz(14))
+          .fontWeight(FontWeight.Bold)
+          .fontColor(ON_ACCENT)
+          .maxLines(1)
+        Text(line2)
+          .fontSize(fsz(9))
+          .fontWeight(FontWeight.Bold)
+          .fontColor(ON_ACCENT)
+          .maxLines(1)
+      }
+      .width(52)
+      .height(52)
+      .borderRadius(26)
+      .backgroundColor(ACCENT)
+      .justifyContent(FlexAlign.Center)
+      .alignItems(HorizontalAlign.Center)
+      .border({ width: 2, color: this.curTab === index ? TEXT : LINE })
+      .shadow({ radius: 10, color: '#4D000000', offsetX: 0, offsetY: 3 })
+      .offset({ y: -12 })
+      .onClick(() => {
+        this.switchTab(index);
+      })
+
+      Row()
+        .width(18)
+        .height(2)
+        .borderRadius(1)
+        .backgroundColor(this.curTab === index ? ACCENT : Color.Transparent)
+        .margin({ top: -6 })
+    }
+    .width(64)
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .alignItems(HorizontalAlign.Center)
+    .onClick(() => {
+      this.switchTab(index);
+    })
+  }
+
   /** 功能页正文：1.2.2 起工具能力下放到「XS工具箱」，星枢本体只保留终端 */
   @Builder FuncBody() {
     Column() {
@@ -2629,7 +2788,47 @@ private async doBgInstall(): Promise<void> {
     })
   }
 
-  /** 宽屏左侧栏：品牌 + 全部十个入口，替代底栏 + 功能页内的二级侧栏 */
+  /** 宽屏左侧栏 AI 指南突出入口，与窄屏底栏 CenterTabItem 保持视觉一致 */
+  @Builder CenterRailItem(i: number, badge: string, label: string) {
+    Row({ space: 8 }) {
+      Row()
+        .width(3)
+        .height(18)
+        .borderRadius(2)
+        .backgroundColor(this.navIndex() === i ? ACCENT : Color.Transparent)
+      Row() {
+        Text(badge)
+          .fontSize(fsz(10))
+          .fontWeight(FontWeight.Bold)
+          .fontColor(ON_ACCENT)
+          .maxLines(1)
+      }
+      .width(26)
+      .height(26)
+      .borderRadius(13)
+      .backgroundColor(ACCENT)
+      .justifyContent(FlexAlign.Center)
+      .border({ width: 1.5, color: this.navIndex() === i ? TEXT : LINE })
+
+      Text(label)
+        .fontSize(fsz(13))
+        .fontWeight(FontWeight.Bold)
+        .fontColor(this.navIndex() === i ? TEXT : ACCENT)
+        .maxLines(1)
+        .layoutWeight(1)
+    }
+    .width('100%')
+    .height(48)
+    .padding({ left: 10, right: 10 })
+    .borderRadius(14)
+    .backgroundColor(this.navIndex() === i ? ACCENT_SOFT : CARD)
+    .border({ width: 1, color: this.navIndex() === i ? ACCENT : LINE })
+    .onClick(() => {
+      this.goto(i);
+    })
+  }
+
+  /** 宽屏左侧栏：品牌 + 六个入口，替代底栏 */
   @Builder NavRail() {
     Column() {
       // 品牌块：不再放分组小标题，整列只留入口本身
@@ -2643,13 +2842,14 @@ private async doBgInstall(): Promise<void> {
 
       Divider().color(LINE).strokeWidth(1).opacity(0.6)
 
-      // 均匀平铺：四个入口按剩余高度等距散开，不再挤在顶部
+      // 均匀平铺：六个入口按剩余高度等距散开，不再挤在顶部
       Column({ space: 6 }) {
         this.RailItem(0, '概览')
         this.RailItem(1, '终端')
         this.RailItem(2, '后台')
-        this.RailItem(3, '接口')
-        this.RailItem(4, '关于')
+        this.CenterRailItem(3, 'AI', '指南')
+        this.RailItem(4, '接口')
+        this.RailItem(5, '关于')
       }
       .width('100%')
       .layoutWeight(1)
@@ -2674,6 +2874,8 @@ private async doBgInstall(): Promise<void> {
       } else if (this.curTab === 2) {
         this.BackgroundTab()
       } else if (this.curTab === 3) {
+        this.AiGuideTab()
+      } else if (this.curTab === 4) {
         this.ApiTab()
       } else {
         this.AboutTab()
@@ -2896,7 +3098,7 @@ private async doBgInstall(): Promise<void> {
         Row({ space: 8 }) {
           this.QuickCell('终端', 'shell 命令', 0)
           this.QuickTab('后台', '界面杀掉后仍在跑', 2)
-          this.QuickTab('接口', 'HTTP 网关', 3)
+          this.QuickTab('接口', 'HTTP 网关', 4)
         }
         .width('100%')
         Text('屏幕 / 进程 / 文件 / 应用 / 解锁 / 诊断 已下放到「XS工具箱」')
@@ -3079,7 +3281,7 @@ private async doBgInstall(): Promise<void> {
           .width('100%')
 
           Row({ space: 8 }) {
-            Text('http://127.0.0.1:' + this.apiPort)
+            Text((this.listenAll ? 'http://0.0.0.0:' : 'http://127.0.0.1:') + this.apiPort)
               .fontSize(fsz(11)).fontColor(ACCENT).fontFamily('monospace')
               .layoutWeight(1).maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -3094,6 +3296,65 @@ private async doBgInstall(): Promise<void> {
         .backgroundColor(CARD)
         .borderRadius(18)
         .width('100%')
+
+        // 监听地址开关：默认 127.0.0.1，打开后 0.0.0.0 供局域网/卓易通容器访问
+        Column({ space: 8 }) {
+          Row({ space: 10 }) {
+            Column({ space: 2 }) {
+              Text('允许局域网/容器访问').fontSize(fsz(13)).fontColor(TEXT)
+              Text(this.listenAll ? '监听 0.0.0.0（局域网与容器可连）' : '仅监听 127.0.0.1（本机回环，默认）')
+                .fontSize(fsz(10)).fontColor(this.listenAll ? ACCENT : MUTED).maxLines(1)
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
+            Toggle({ type: ToggleType.Switch, isOn: this.listenAll })
+              .selectedColor(ACCENT)
+              .onChange((v: boolean) => {
+                if (v === this.listenAll) {
+                  return;
+                }
+                this.listenAll = v;
+                this.api.setListenAll(v);
+                this.saveApi(this.apiOn);
+                if (this.apiOn) {
+                  this.listenDirty = true;
+                  this.toast('监听地址已切换为 ' + (v ? '0.0.0.0' : '127.0.0.1') + '，重启网关后生效');
+                } else {
+                  this.listenDirty = false;
+                }
+                this.log('监听地址设置已改为 ' + (v ? '0.0.0.0' : '127.0.0.1'));
+              })
+          }
+          .width('100%')
+
+          if (this.listenAll) {
+            Text('安全提示：同局域网设备可探测端口，但无 token 无法调用。')
+              .fontSize(fsz(10)).fontColor(WARN).lineHeight(15).width('100%')
+          }
+
+          if (this.listenDirty && this.apiOn) {
+            Row({ space: 8 }) {
+              Text('切换后需重启网关生效')
+                .fontSize(fsz(10)).fontColor(ACCENT).layoutWeight(1)
+              Text('立即重启')
+                .fontSize(fsz(10)).fontWeight(FontWeight.Bold).fontColor(ON_ACCENT)
+                .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+                .backgroundColor(ACCENT).borderRadius(8)
+                .onClick(() => {
+                  this.restartApi();
+                })
+            }
+            .width('100%')
+          } else {
+            Text('切换后需重启网关（或重激活后台）生效')
+              .fontSize(fsz(10)).fontColor(MUTED).width('100%')
+          }
+        }
+        .width('100%')
+        .padding(16)
+        .backgroundColor(CARD)
+        .borderRadius(18)
+        .alignItems(HorizontalAlign.Start)
 
         // 高危端点：一句话说清风险，不留长文
         Row({ space: 10 }) {
@@ -3117,6 +3378,49 @@ private async doBgInstall(): Promise<void> {
         .padding(16)
         .backgroundColor(CARD)
         .borderRadius(18)
+
+        // 解锁 PIN：/v1/screen/unlock 只读本机 preferences 的 unlockPin
+        Column({ space: 8 }) {
+          Row({ space: 8 }) {
+            Column({ space: 2 }) {
+              Text('解锁 PIN').fontSize(fsz(13)).fontColor(TEXT)
+              Text(this.pinSaved ? '已保存（/v1/screen/unlock 可用）' : '未保存（/v1/screen/unlock 会报未保存 PIN）')
+                .fontSize(fsz(10)).fontColor(this.pinSaved ? ACCENT : WARN).maxLines(1)
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
+            Text(this.pinSaved ? '清除' : '')
+              .fontSize(fsz(11)).fontColor(this.pinSaved ? ACCENT : MUTED)
+              .onClick(() => {
+                if (this.pinSaved) {
+                  this.pinText = '';
+                  this.savePin();
+                }
+              })
+          }
+          .width('100%')
+
+          Row({ space: 8 }) {
+            TextInput({ text: $$this.pinText, placeholder: '锁屏数字 PIN，仅存本机' })
+              .type(InputType.Password).maxLength(12).height(38).fontSize(fsz(12))
+              .backgroundColor(CARD2).fontColor(TEXT).borderRadius(10).layoutWeight(1)
+            Button('保存')
+              .height(38).width(64).fontSize(fsz(12)).fontWeight(FontWeight.Bold)
+              .backgroundColor(ACCENT).fontColor(ON_ACCENT).borderRadius(10)
+              .onClick(() => {
+                this.savePin();
+              })
+          }
+          .width('100%')
+
+          Text('PIN 只写进星枢自己的 preferences 键 unlockPin，任何接口都不接受 PIN 入参；不填则 /v1/screen/unlock 只能报「本机未保存 PIN」。')
+            .fontSize(fsz(10)).fontColor(MUTED).lineHeight(15).width('100%')
+        }
+        .width('100%')
+        .padding(16)
+        .backgroundColor(CARD)
+        .borderRadius(18)
+        .alignItems(HorizontalAlign.Start)
 
         Row({ space: 8 }) {
           Button('自测 /v1/ping').layoutWeight(1).height(46).fontSize(fsz(14)).fontWeight(FontWeight.Bold)
@@ -3147,6 +3451,199 @@ private async doBgInstall(): Promise<void> {
     .scrollBar(BarState.Off)
     .layoutWeight(1)
   }
+
+  @Builder GuideCodeBlock(title: string, tip: string, code: string) {
+    Column({ space: 6 }) {
+      Row({ space: 8 }) {
+        Text(title).fontSize(fsz(12)).fontWeight(FontWeight.Bold).fontColor(TEXT).layoutWeight(1)
+        Text('复制')
+          .fontSize(fsz(11))
+          .fontWeight(FontWeight.Bold)
+          .fontColor(ACCENT)
+          .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+          .borderRadius(10)
+          .backgroundColor(ACCENT_SOFT)
+          .onClick(() => {
+            this.copyText(code, tip);
+          })
+      }
+      .width('100%')
+
+      this.Out(code, TEXT)
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder AiGuideTab() {
+    Scroll() {
+      Column({ space: 14 }) {
+        // ---- 前置必读：先开网关 ----
+        Column({ space: 8 }) {
+          Text('【第一步：先在「接口」页打开「HTTP 网关」开关（网关默认关闭，不开的话所有请求都会 connection refused）】')
+            .fontSize(fsz(13))
+            .fontWeight(FontWeight.Bold)
+            .fontColor(ACCENT)
+            .lineHeight(20)
+            .width('100%')
+
+          Row({ space: 8 }) {
+            Text(this.apiOn ? '当前状态：网关已开启' : '当前状态：网关未开启（请先前往「接口」页开启）')
+              .fontSize(fsz(11))
+              .fontColor(this.apiOn ? ACCENT : TEXT)
+              .layoutWeight(1)
+            Text('去「接口」页 ›')
+              .fontSize(fsz(11))
+              .fontWeight(FontWeight.Bold)
+              .fontColor(ON_ACCENT)
+              .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+              .backgroundColor(ACCENT)
+              .borderRadius(8)
+              .onClick(() => {
+                this.switchTab(4);
+              })
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+        }
+        .width('100%')
+        .padding(14)
+        .backgroundColor(ACCENT_SOFT)
+        .borderRadius(16)
+        .border({ width: 1.5, color: ACCENT })
+        .alignItems(HorizontalAlign.Start)
+
+        // ---- 1. 接入方法 ----
+        this.SectionTitle('1. 接入方法', '按调用方环境选择本机回环或宿主机网卡接入')
+
+        // A. 鸿蒙 App 接入
+        Column({ space: 10 }) {
+          Row({ space: 8 }) {
+            Text('A. 鸿蒙 App 接入').fontSize(fsz(14)).fontWeight(FontWeight.Bold).fontColor(ACCENT).layoutWeight(1)
+            Text('去「接口」页 ›')
+              .fontSize(fsz(11)).fontColor(ACCENT)
+              .onClick(() => {
+                this.switchTab(4);
+              })
+          }
+          .width('100%')
+
+          this.KindRow('端点地址', 'http://127.0.0.1:' + this.guidePort())
+          this.KindRow('鉴权请求头', 'X-StarPivot-Token（在「接口」页查看）')
+          this.KindRow('连接策略', '单连接只处理一个请求，必须 Connection: close')
+
+          Text('注意：星枢 HTTP 网关不支持 HTTP Keep-Alive 复用，务必显式传入 Connection: close 并在请求结束后销毁请求对象，避免后续请求挂起。')
+            .fontSize(fsz(11)).fontColor(MUTED).lineHeight(17).width('100%')
+
+          this.GuideCodeBlock('ArkTS 调用示例', 'ArkTS 示例已复制', this.guideArkTsCode())
+
+          Text('常用端点（均支持 POST + JSON，除 /v1/ping 免令牌外均需携带 X-StarPivot-Token）：')
+            .fontSize(fsz(11)).fontWeight(FontWeight.Bold).fontColor(TEXT).width('100%').margin({ top: 4 })
+
+          Flex({ wrap: FlexWrap.Wrap }) {
+            ForEach(GUIDE_ENDPOINTS, (ep: string) => {
+              Text(ep)
+                .fontSize(fsz(10))
+                .fontColor(ACCENT)
+                .fontFamily('monospace')
+                .padding({ left: 8, right: 8, top: 5, bottom: 5 })
+                .margin({ right: 6, bottom: 6 })
+                .backgroundColor(CARD2)
+                .borderRadius(8)
+            }, (ep: string) => ep)
+          }
+          .width('100%')
+
+          Text('参数与开关要点：\n'
+            + '• /v1/capabilities：无需设备通道，可立即探测可用能力及 shell 开关状态\n'
+            + '• /v1/shell：默认关闭，需先在「接口」页打开开关，body 为 {"cmd":"..."}\n'
+            + '• /v1/app/list|start|stop：包名参数名是 bundle（不是 bundleName），如 {"bundle":"..."}\n'
+            + '• 其它常用 body：screen/capture(width,height)、screen/tap(x,y)、screen/swipe(x1,y1,x2,y2,duration)、screen/key(key)、screen/text(text)、file/list|read|write(path,content)\n'
+            + '• 串行排队：网关一次处理一个请求，请勿并发调用')
+            .fontSize(fsz(10)).fontColor(MUTED).lineHeight(16).width('100%')
+        }
+        .width('100%')
+        .padding(16)
+        .backgroundColor(CARD)
+        .borderRadius(18)
+        .alignItems(HorizontalAlign.Start)
+
+        // B. 卓易通容器接入
+        Column({ space: 10 }) {
+          Text('B. 卓易通容器接入').fontSize(fsz(14)).fontWeight(FontWeight.Bold).fontColor(ACCENT).width('100%')
+
+          Text('默认仅监听 127.0.0.1，容器内的 127.0.0.1 指向容器自身。请先在「接口」页打开「允许局域网/容器访问」开关并重启网关（绑定 0.0.0.0），再连以下宿主机虚拟网卡 IP。')
+            .fontSize(fsz(11)).fontColor(TEXT).lineHeight(17).width('100%')
+
+          this.KindRow('Wi-Fi 宿主机 IP', '172.17.1.1')
+          this.KindRow('个人热点宿主机 IP', '172.17.11.1')
+          this.KindRow('蜂窝网络宿主机 IP', '172.17.0.1')
+
+          Text('注意：先打开允许局域网访问开关并重启网关，再按顺序探测可用 IP（切勿写死单一 IP）。若个别容器网络模式下直连不可达，可改走 PC broker + hdc rport。')
+            .fontSize(fsz(11)).fontColor(MUTED).lineHeight(17).width('100%')
+
+          this.GuideCodeBlock('宿主机 IP 探测脚本（curl 循环）', '探测脚本已复制', this.guideProbeCode())
+        }
+        .width('100%')
+        .padding(16)
+        .backgroundColor(CARD)
+        .borderRadius(18)
+        .alignItems(HorizontalAlign.Start)
+
+        // ---- 2. 给 AI 的提示词 ----
+        this.SectionTitle('2. 给 AI 的提示词', '复制下方整段提示词发给 AI，即可直接上手控制手机')
+
+        Column({ space: 10 }) {
+          this.GuideCodeBlock('提示词模板（含端点、鉴权与权限说明）', 'AI 提示词已复制', this.guideAiPrompt())
+
+          Button('一键复制 AI 提示词')
+            .width('100%')
+            .height(44)
+            .fontSize(fsz(13))
+            .fontWeight(FontWeight.Bold)
+            .backgroundColor(ACCENT)
+            .fontColor(ON_ACCENT)
+            .borderRadius(12)
+            .stateEffect(this.animOn)
+            .onClick(() => {
+              this.copyText(this.guideAiPrompt(), 'AI 提示词已复制');
+            })
+        }
+        .width('100%')
+        .padding(16)
+        .backgroundColor(CARD)
+        .borderRadius(18)
+        .alignItems(HorizontalAlign.Start)
+
+        // ---- 3. 配套 Skill ----
+        this.SectionTitle('3. 配套 Skill', '让 AI 自动加载完整端点协议与容器探测流程')
+
+        Column({ space: 10 }) {
+          this.KindRow('Skill 名称', 'starpivot-phone-control')
+          this.KindRow('发布方式', '暂未公开发布')
+
+          Text('AI 加载 starpivot-phone-control 后，会自动掌握所有 /v1/* 接口的参数结构、卓易通宿主机探测、截图与 UI 树大响应落盘读取等全部细节，无需每次手动粘贴文档。')
+            .fontSize(fsz(11)).fontColor(MUTED).lineHeight(17).width('100%')
+
+          Text('配套 Skill：starpivot-phone-control（发布地址待补充，可搜索 GitHub 关键词 starpivot skill）。'
+            + '在正式仓库地址公布前，请直接复制本页「提示词模板」，效果等价。')
+            .fontSize(fsz(11)).fontColor(ACCENT).lineHeight(17).width('100%')
+        }
+        .width('100%')
+        .padding(16)
+        .backgroundColor(CARD)
+        .borderRadius(18)
+        .alignItems(HorizontalAlign.Start)
+
+        Row().height(12)
+      }
+      .padding({ left: 16, right: 16, top: 16, bottom: 24 })
+      .alignItems(HorizontalAlign.Start)
+    }
+    .scrollBar(BarState.Off)
+    .edgeEffect(EdgeEffect.Spring)
+    .layoutWeight(1)
+  }
   @Builder AboutRow(k: string, v: string) {
     Row() {
       Text(k).fontSize(fsz(13)).fontColor(MUTED)
@@ -3174,7 +3671,7 @@ private async doBgInstall(): Promise<void> {
             Text('StarPivot').fontSize(fsz(12)).fontColor(MUTED)
           }
           .alignItems(VerticalAlign.Bottom)
-          Text('v' + (this.appVer.length > 0 ? this.appVer : '1.2.2') + ' · com.starpivot.xs')
+          Text('v' + (this.appVer.length > 0 ? this.appVer : '1.2.2') + ' · com.starpivot.hdctool.xs')
             .fontSize(fsz(11)).fontColor(MUTED)
         }
         .alignItems(HorizontalAlign.Start)
@@ -3237,7 +3734,7 @@ private async doBgInstall(): Promise<void> {
               TextInput({ text: $$this.apiPort })
                 .type(InputType.Number).width(88).height(34).fontSize(fsz(12))
                 .backgroundColor(CARD2).fontColor(TEXT).borderRadius(10)
-              Text('127.0.0.1:' + this.apiPort)
+              Text((this.listenAll ? '0.0.0.0:' : '127.0.0.1:') + this.apiPort)
                 .fontSize(fsz(10)).fontColor(MUTED).layoutWeight(1).maxLines(1)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
             }
@@ -3392,14 +3889,16 @@ private async doBgInstall(): Promise<void> {
       this.TabItem(0, '概览')
       this.TabItem(1, '功能')
       this.TabItem(2, '后台')
-      this.TabItem(3, '接口')
-      this.TabItem(4, '关于')
+      this.CenterTabItem(3, 'AI', '指南')
+      this.TabItem(4, '接口')
+      this.TabItem(5, '关于')
     }
     .width('100%')
     .height(56 + this.insBot)
     .padding({ bottom: this.insBot })
     .backgroundColor(CARD)
     .border({ width: { top: 1 }, color: LINE })
+    .zIndex(2)
   }
 
   /** 页面骨架。参数 k 只为在改配色时把整棵树重建一次，本身不参与布局 */
@@ -3436,7 +3935,7 @@ private async doBgInstall(): Promise<void> {
         .height('100%')
         .alignItems(VerticalAlign.Top)
       } else {
-        // 窄屏（手机）：底栏四个一级入口，功能页内部用顶部 chip 选子页
+        // 窄屏（手机）：底栏六个一级入口
         Column() {
           this.Header()
 

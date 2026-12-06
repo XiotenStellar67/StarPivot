@@ -14,7 +14,7 @@ export default class MyAbilityStage extends AbilityStage {
         appRecovery.SaveModeFlag.SAVE_WITH_FILE
       );
       const want: Want = {
-        bundleName: 'com.starpivot.xs',
+        bundleName: 'com.starpivot.hdctool.xs',
         abilityName: 'EntryAbility'
       };
       appRecovery.setRestartWant(want);

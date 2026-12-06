@@ -25,7 +25,7 @@ Automatically generate signature，登录华为账号），会得到：
     debug.p12      密钥库
     密钥别名        在 Signing Configs 里能看到，通常形如 debugKey
 
-Profile 的 bundle-name 必须是 com.starpivot.xs，且授权了你自己的设备。
+Profile 的 bundle-name 必须是 com.starpivot.hdctool.xs，且授权了你自己的设备。
 自动签名在手机连着电脑时生成，天然带上你的设备。
 
 ⚠️ 换签名链 = 换应用身份
@@ -126,7 +126,7 @@ def sign_app(java, jar, src, dst, cer, p7b, keystore, alias, ks_pwd, key_pwd, al
         "-keystoreFile", keystore,
         "-keyPwd", key_pwd, "-keystorePwd", ks_pwd,
     ]
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     out = (r.stdout or "") + (r.stderr or "")
     if r.returncode != 0 or "sign-app success" not in out:
         tail = "\n".join(out.strip().splitlines()[-12:])
@@ -141,7 +141,7 @@ def verify_app(java, jar, hap):
             [java, "-jar", jar, "verify-app", "-inFile", hap,
              "-outCertChain", str(tmpd / "c.cer"),
              "-outProfile", str(tmpd / "p.p7b")],
-            capture_output=True, text=True)
+            capture_output=True, text=True, encoding="utf-8", errors="replace")
         out = (r.stdout or "") + (r.stderr or "")
         return "verify-app success" in out, out
     finally:
@@ -216,7 +216,7 @@ def main():
           f"versionCode {old_manifest.get('versionCode')} / "
           f"{old_manifest.get('size'):,} B")
     print("\n需要你 DevEco 自动签名生成的三样材料（.cer / .p7b / .p12）。")
-    print("Profile 必须匹配包名 com.starpivot.xs 且授权了你这台设备。\n")
+    print("Profile 必须匹配包名 com.starpivot.hdctool.xs 且授权了你这台设备。\n")
 
     cer = str(Path(a.cer or ask("证书 .cer")).expanduser())
     p7b = str(Path(a.p7b or ask("Profile .p7b")).expanduser())

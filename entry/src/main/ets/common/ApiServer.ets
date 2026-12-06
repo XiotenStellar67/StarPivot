@@ -1,7 +1,8 @@
 import { socket } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';
 import { display } from '@kit.ArkUI';
-import { bundleManager } from '@kit.AbilityKit';
+import { bundleManager, common } from '@kit.AbilityKit';
+import { preferences } from '@kit.ArkData';
 import { ExecResult, HealthInfo, ProcessItem } from './Broker';
 import { Gateway } from './Gateway';
 
@@ -42,6 +43,21 @@ interface ReqBody {
 }
 
 export class ApiServer {
+  /** 单例：供 QueueBridge 等本地模块复用同一套路由逻辑 */
+  private static inst: ApiServer | null = null;
+
+  static get(): ApiServer {
+    if (ApiServer.inst === null) {
+      ApiServer.inst = new ApiServer();
+    }
+    return ApiServer.inst;
+  }
+
+  /** 本地路由入口，不经过 TCP */
+  async routeLocal(method: string, path: string, body: string): Promise<string> {
+    return await this.route(method, path, body, this.token);
+  }
+
   private srv: socket.TCPSocketServer | null = null;
   private token: string = '';
   private port: number = 0;
@@ -54,10 +70,29 @@ export class ApiServer {
   served: number = 0;
   /** /v1/shell 开关，默认关：这条端点等于把 shell 借给任何拿到令牌的本机应用 */
   private shellOn: boolean = false;
+  /** 监听地址开关，默认关（仅 127.0.0.1）；打开后监听 0.0.0.0 供容器/局域网访问 */
+  private listenAll: boolean = false;
+  private ctx: common.Context | null = null;
   private keepAliveMode: string = '';
+
+  setContext(ctx: common.Context): void {
+    this.ctx = ctx;
+  }
 
   setShell(on: boolean): void {
     this.shellOn = on;
+  }
+
+  setListenAll(on: boolean): void {
+    this.listenAll = on;
+  }
+
+  isListenAll(): boolean {
+    return this.listenAll;
+  }
+
+  getListenAddress(): string {
+    return this.listenAll ? '0.0.0.0' : '127.0.0.1';
   }
 
   /** 后台保活当前生效的长时任务类型，没开就是空串；只用于 /v1/ping 回报状态 */
@@ -90,10 +125,20 @@ export class ApiServer {
     }
   }
 
-  async start(port: number, token: string): Promise<void> {
+  async start(port: number, token: string, listenAll?: boolean): Promise<void> {
     if (this.isRunning) {
       return;
     }
+    if (listenAll !== undefined) {
+      this.listenAll = listenAll;
+    } else if (this.ctx !== null) {
+      try {
+        const store = preferences.getPreferencesSync(this.ctx, { name: 'starpivot' });
+        this.listenAll = store.getSync('listenAll', this.listenAll) as boolean;
+      } catch (e) {
+      }
+    }
+    const bindAddr: string = this.listenAll ? '0.0.0.0' : '127.0.0.1';
     const s: socket.TCPSocketServer = socket.constructTCPSocketServerInstance();
     // ── 必须重试 ──────────────────────────────────────────────────────
     // 后台模块是被 force-stop 主界面之后才起来的，主界面原来那个监听 socket
@@ -104,7 +149,7 @@ export class ApiServer {
     let bound: boolean = false;
     for (let i = 0; i < 24; i++) {
       try {
-        await s.listen({ address: '127.0.0.1', port: port });
+        await s.listen({ address: bindAddr, port: port });
         bound = true;
         break;
       } catch (e) {
@@ -125,7 +170,7 @@ export class ApiServer {
     this.port = port;
     this.token = token;
     this.isRunning = true;
-    this.logger('API 网关已监听 127.0.0.1:' + port);
+    this.logger('API 网关已监听 ' + bindAddr + ':' + port);
   }
 
   async stop(): Promise<void> {
@@ -144,86 +189,186 @@ export class ApiServer {
 
   private serve(client: socket.TCPSocketConnection): void {
     this.served++;
-    let buf: string = '';
+    // [SP-FIX-HTTP] Byte-buffered HTTP parser: avoids UTF-8 byte vs UTF-16 char Content-Length mismatch
+    let buf: Uint8Array = new Uint8Array(4096);
+    let bufLen: number = 0;
+    let headEnd: number = -1;
+    let method: string = 'GET';
+    let path: string = '/';
+    let contentLength: number = 0;
+    let reqToken: string = '';
     let done: boolean = false;
     const dec: util.TextDecoder = util.TextDecoder.create('utf-8', { ignoreBOM: true });
-    // 兜底关连接：半截请求（只发 header 不发 body）或空了连的客户端不能一直占着 fd
-    setTimeout(() => {
+    // 兜底关连接：半截请求（只发 header 不发 body）或空连的客户端不能一直占着 fd
+    const idleTimer: number = setTimeout(() => {
       if (!done) {
         done = true;
         try {
-          client.close();
+          // [DSH-FIX-P06] close() 返回 Promise，加 .catch 避免未捕获 rejection
+          client.close().catch(() => {});
         } catch (e) {
         }
       }
     }, 15000);
+    client.on('close', () => {
+      done = true;
+      clearTimeout(idleTimer);
+    });
+    client.on('error', () => {
+      done = true;
+      clearTimeout(idleTimer);
+    });
     client.on('message', (info: socket.SocketMessageInfo) => {
       if (done) {
         return;
       }
-      try {
-        buf += dec.decodeToString(new Uint8Array(info.message));
-      } catch (e) {
-        return;
-      }
+      const chunk: Uint8Array = new Uint8Array(info.message);
       // 上限保护：本机恶意客户端灌大包时不至于把进程内存吃穿
-      if (buf.length > 3 * 1024 * 1024) {
+      if (bufLen + chunk.length > 3 * 1024 * 1024) {
         done = true;
+        clearTimeout(idleTimer);
         this.reply(client, 413, '{"ok":false,"error":"request too large"}');
         return;
       }
-      const headEnd: number = buf.indexOf('\r\n\r\n');
+      if (bufLen + chunk.length > buf.length) {
+        let cap: number = buf.length;
+        while (cap < bufLen + chunk.length) {
+          cap = cap * 2;
+        }
+        const grown: Uint8Array = new Uint8Array(cap);
+        if (bufLen > 0) {
+          grown.set(buf.subarray(0, bufLen), 0);
+        }
+        buf = grown;
+      }
+      buf.set(chunk, bufLen);
+      bufLen += chunk.length;
       if (headEnd < 0) {
-        if (buf.length > 64 * 1024) {
-          done = true;
-          try {
-            client.close();
-          } catch (e) {
+        for (let i = 0; i + 3 < bufLen; i++) {
+          if (buf[i] === 0x0D && buf[i + 1] === 0x0A &&
+            buf[i + 2] === 0x0D && buf[i + 3] === 0x0A) {
+            headEnd = i;
+            break;
           }
         }
-        return;
-      }
-      const lines: string[] = buf.substring(0, headEnd).split('\r\n');
-      let contentLength: number = 0;
-      let reqToken: string = '';
-      for (let i = 0; i < lines.length; i++) {
-        const line: string = lines[i];
-        const p: number = line.indexOf(':');
-        if (p <= 0) {
-          continue;
+        if (headEnd < 0) {
+          if (bufLen > 64 * 1024) {
+            done = true;
+            clearTimeout(idleTimer);
+            try {
+              // [DSH-FIX-P06] close() 返回 Promise，加 .catch 避免未捕获 rejection
+              client.close().catch(() => {});
+            } catch (e) {
+            }
+          }
+          return;
         }
-        const name: string = line.substring(0, p).trim().toLowerCase();
-        const value: string = line.substring(p + 1).trim();
-        if (name === 'content-length') {
-          const n: number = parseInt(value, 10);
-          // parseInt 失败会给 NaN，直接参与比较和 substring 会静默错位
-          contentLength = (isNaN(n) || n < 0) ? 0 : n;
-        } else if (name === 'x-starpivot-token') {
-          reqToken = value;
+        const headText: string = dec.decodeToString(buf.subarray(0, headEnd));
+        const lines: string[] = headText.split('\r\n');
+        for (let i = 0; i < lines.length; i++) {
+          const line: string = lines[i];
+          const p: number = line.indexOf(':');
+          if (p <= 0) {
+            continue;
+          }
+          const name: string = line.substring(0, p).trim().toLowerCase();
+          const value: string = line.substring(p + 1).trim();
+          if (name === 'content-length') {
+            const n: number = parseInt(value, 10);
+            // parseInt 失败会给 NaN，直接参与比较和切片会静默错位
+            contentLength = (isNaN(n) || n < 0) ? 0 : n;
+          } else if (name === 'x-starpivot-token') {
+            reqToken = value;
+          }
         }
+        const firstLine: string[] = lines[0].split(' ');
+        method = firstLine.length > 0 ? firstLine[0] : 'GET';
+        const rawPath: string = firstLine.length > 1 ? firstLine[1] : '/';
+        const qIdx: number = rawPath.indexOf('?');
+        path = qIdx >= 0 ? rawPath.substring(0, qIdx) : rawPath;
       }
-      if (buf.length - (headEnd + 4) < contentLength) {
+
+      if (bufLen - (headEnd + 4) < contentLength) {
         return;
       }
       done = true;
-      const firstLine: string[] = lines[0].split(' ');
-      const method: string = firstLine.length > 0 ? firstLine[0] : 'GET';
-      const path: string = firstLine.length > 1 ? firstLine[1] : '/';
-      const body: string = buf.substring(headEnd + 4, headEnd + 4 + contentLength);
+      clearTimeout(idleTimer);
+      let body: string = '';
+      if (contentLength > 0) {
+        try {
+          body = dec.decodeToString(buf.subarray(headEnd + 4, headEnd + 4 + contentLength));
+        } catch (e) {
+          body = '';
+        }
+      }
       this.dispatch(client, method, path, body, reqToken);
     });
+  }
+
+  private reqTimeout(path: string): number {
+    if (path === '/v1/app/list') {
+      return 95000;
+    }
+    if (path === '/v1/app/install') {
+      return 65000;
+    }
+    if (path === '/v1/device/memory') {
+      return 50000;
+    }
+    if (path === '/v1/screen/capture' || path === '/v1/shell' || path === '/v1/ui/dump' ||
+      path === '/v1/file/read' || path === '/v1/file/base64' || path === '/v1/app/detail' ||
+      path === '/v1/log/hilog' || path === '/v1/log/events' || path === '/v1/log/crash' ||
+      path === '/v1/log/crashDetail' || path === '/v1/device/top' || path === '/v1/device/cpu' ||
+      path === '/v1/net/traffic' || path === '/v1/process/detail' || path === '/v1/app/shared' ||
+      path === '/v1/app/patch' || path === '/v1/net/http' || path === '/v1/screen/unlock') {
+      return 35000;
+    }
+    return 18000;
   }
 
   private dispatch(client: socket.TCPSocketConnection, method: string, path: string,
                    body: string, token: string): void {
     this.logger('请求 ' + method + ' ' + path);
+    // 纯本地端点绕过串行队列：capabilities 不碰 hdcd；已在线时的 ping 直接瞬回
+    if (path === '/v1/capabilities' && token === this.token) {
+      this.reply(client, 200, this.localCapabilities());
+      return;
+    }
+    if (method !== 'OPTIONS' && path === '/v1/ping' && Gateway.isQuickAlive()) {
+      this.reply(client, 200, '{"ok":true,"service":"starpivot","version":"' + this.ver() +
+        '","port":' + this.port + ',"broker":true,"keepAlive":"' + this.keepAliveMode + '"}');
+      return;
+    }
+    const maxMs: number = this.reqTimeout(path);
     // 全部请求排队串行：底层 hdcd 会话只有一条，并发会让回包错位、甚至卡死整条通道
     const job: () => Promise<void> = async (): Promise<void> => {
+      // 超时熔断：按端点真实耗时设上限，避免误杀合法慢操作（如 appList/capture/install）
+      let timer: number = -1;
+      const timeout: Promise<string> = new Promise<string>((resolve) => {
+        timer = setTimeout(() => resolve('{"ok":false,"code":504,"error":"gateway timeout"}'), maxMs);
+      });
       try {
-        const payload: string = await this.route(method, path, body, token);
-        const code: number = payload.indexOf('"code":401') >= 0 ? 401 : 200;
+        const routeP: Promise<string> = this.route(method, path, body, token);
+        // [DSH-FIX-P06] 防止超时后 routeP 仍在后台执行并 reject 时触发未捕获 Promise rejection
+        routeP.catch(() => {});
+        let payload: string;
+        // [SP-FIX-ABORT] 超时即强制丢弃僵死的 hdcd 会话，让下一次请求拿到全新会话
+        let timedOut: boolean = false;
+        const wrappedTimeout: Promise<string> = timeout.then((v: string) => {
+          timedOut = true;
+          Gateway.reset();
+          return v;
+        });
+        payload = await Promise.race<string>([routeP, wrappedTimeout]);
+        clearTimeout(timer);
+        if (timedOut) {
+          this.logger('请求超时，已 reset 网关会话: ' + method + ' ' + path);
+        }
+        const code: number = (payload.indexOf('"code":401') >= 0) ? 401
+          : (payload.indexOf('"code":504') >= 0 ? 504 : 200);
         this.reply(client, code, payload);
       } catch (e) {
+        clearTimeout(timer);
         this.logger('路由异常: ' + JSON.stringify(e));
         this.reply(client, 500, '{"ok":false,"error":"internal error"}');
       }
@@ -232,22 +377,54 @@ export class ApiServer {
   }
 
   private reply(client: socket.TCPSocketConnection, code: number, payload: string): void {
-    const bodyBytes: Uint8Array = new util.TextEncoder().encodeInto(payload);
-    const head: string = 'HTTP/1.1 ' + code + ' ' + (code === 200 ? 'OK' : (code === 401 ? 'Unauthorized' : 'Error')) + '\r\n' +
+    // [SP-FIX-REPLY] Build the whole HTTP response as BYTES, then send in 16KB ArrayBuffer chunks.
+    const enc: util.TextEncoder = new util.TextEncoder();
+    const bodyBytes: Uint8Array = payload.length > 0 ? enc.encodeInto(payload) : new Uint8Array(0);
+    const headStr: string = 'HTTP/1.1 ' + code + ' ' + (code === 200 ? 'OK' : (code === 401 ? 'Unauthorized' : 'Error')) + '\r\n' +
       'Content-Type: application/json; charset=utf-8\r\n' +
       'Access-Control-Allow-Origin: *\r\n' +
       'Access-Control-Allow-Headers: *\r\n' +
       'Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n' +
       'Content-Length: ' + bodyBytes.length + '\r\n' +
       'Connection: close\r\n\r\n';
-    client.send({ data: head + payload }).then(() => {
-      client.close();
+    const headBytes: Uint8Array = enc.encodeInto(headStr);
+    const all: Uint8Array = new Uint8Array(headBytes.length + bodyBytes.length);
+    all.set(headBytes, 0);
+    all.set(bodyBytes, headBytes.length);
+    const CHUNK: number = 16 * 1024;
+    const sendChunks = async (): Promise<void> => {
+      for (let off = 0; off < all.length; off += CHUNK) {
+        const end: number = Math.min(off + CHUNK, all.length);
+        // TCPSendOptions.data expects string | ArrayBuffer (not Uint8Array)
+        const sliceBuf: ArrayBuffer = all.buffer.slice(all.byteOffset + off, all.byteOffset + end);
+        await client.send({ data: sliceBuf });
+      }
+    };
+    sendChunks().then(() => {
+      try {
+        // [DSH-FIX-P06] close() 返回 Promise，加 .catch 避免未捕获 rejection
+        client.close().catch(() => {});
+      } catch (e) {
+      }
     }).catch(() => {
       try {
-        client.close();
+        // [DSH-FIX-P06] close() 返回 Promise，加 .catch 避免未捕获 rejection
+        client.close().catch(() => {});
       } catch (e) {
       }
     });
+  }
+
+  /** 纯本地能力清单（不碰 hdcd，供探活/绕过队列使用） */
+  private localCapabilities(): string {
+    const shellCap: string = this.shellOn ? '"shell",' : '';
+    return '{"ok":true,"caps":["device","device.udid","device.storage","device.top",' + shellCap
+      + '"screen.capture","screen.tap","screen.swipe","screen.key","screen.text","ui.dump",'
+      + '"net.sockets","process.list","process.kill","file.list","file.read","file.base64","file.write","file.remove",'
+      + '"app.list","app.detail","app.start","app.stop","app.install","app.uninstall","app.clean",'
+      + '"log.events","log.hilog","screen.wake","screen.unlock",'
+      + '"log.crash","log.crashDetail","device.memory","device.cpu","net.iface","net.traffic","process.detail",'
+      + '"device.cpufreq","device.cluster","app.shared","app.patch","net.http"]}';
   }
 
   private async route(method: string, path: string, body: string, token: string): Promise<string> {
@@ -267,20 +444,13 @@ export class ApiServer {
     }
 
     if (path === '/v1/ping') {
-      const h: HealthInfo | null = await Gateway.health();
+      const h: HealthInfo | null = await Gateway.health(true);
       const online: boolean = h !== null;
       return '{"ok":true,"service":"starpivot","version":"' + this.ver() + '","port":' + this.port +
         ',"broker":' + (online ? 'true' : 'false') + ',"keepAlive":"' + this.keepAliveMode + '"}';
     }
     if (path === '/v1/capabilities') {
-      const shellCap: string = this.shellOn ? '"shell",' : '';
-      return '{"ok":true,"caps":["device","device.udid","device.storage","device.top",' + shellCap
-        + '"screen.capture","screen.tap","screen.swipe","screen.key","screen.text","ui.dump",'
-        + '"net.sockets","process.list","process.kill","file.list","file.read","file.base64","file.write","file.remove",'
-        + '"app.list","app.detail","app.start","app.stop","app.install","app.uninstall","app.clean",'
-        + '"log.events","log.hilog","screen.wake","screen.unlock",'
-        + '"log.crash","log.crashDetail","device.memory","device.cpu","net.iface","net.traffic","process.detail",'
-        + '"device.cpufreq","device.cluster","app.shared","app.patch","net.http"]}';
+      return this.localCapabilities();
     }
     if (path === '/v1/device') {
       const r: ExecResult = await Gateway.deviceInfo();
@@ -296,7 +466,7 @@ export class ApiServer {
       }
       // 审计：谁在什么时候执行了什么，只记前 120 字符，避免日志被长命令撑爆
       this.logger('shell 调用: ' + cmd.substring(0, 120));
-      const r: ExecResult = await Gateway.exec(cmd, 30000);
+      const r: ExecResult = await Gateway.execMarked(cmd, 30000);
       return this.execJson(r);
     }
     if (path === '/v1/screen/capture') {
