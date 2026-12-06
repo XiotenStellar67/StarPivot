@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "星枢 API 调用演示"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "通过本地网关调用星枢能力"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "XS工具箱"
+    }
+  ]
+}
