@@ -292,48 +292,41 @@ export class WorkerInstaller {
     }
 
     emit(pick('install', 82, '安装模块包（bm install）'));
-    // 先把目标文件的权限/属主一起打出来：这条命令的输出是 install 失败时
-    // 唯一能判断「到底是路径错还是权限错」的证据，成功时那两行无害可忽略。
-    const ins: ExecResult = await Gateway.exec(
-      // -d/--debug 是必需的：worker 用 debug 证书链 + debug profile 签名，
-      // 不传 -d 时 bm 按 release 规则去验这份 pkcs7，结构对不上就报
-      // 9568257 "fail to verify pkcs7 file"。hdc install 之所以能装主包，
-      // 是因为 hdcd 自己会带上 debug 标志；bm 命令行必须显式给。
-      'ls -ln ' + target + ' 2>&1; bm install -p ' + target + ' -d; echo ' + MARK_INSTALL,
-      60000, MARK_INSTALL);
-    let insOut: string = ins.out;
-    // bm 失败时退出码不一定非零，只能看输出关键字
-    if (/\bfail|error|denied|not\s+allow|9568/i.test(insOut)) {
-      // 9 5 6 8 2 6 9 = ERR_APPEXECFWK_INSTALL_FILE_PATH_INVALID。
-      // 若真撞上它，先按「读不到文件」再补一次：显式 chmod 后换 userId 重试。
-      const pathInvalid: boolean = /9568269|file path invalid/i.test(insOut);
-      if (pathInvalid) {
-        emit(pick('install', 86, '首次被拒，按可读权限重试'));
-        const retry: ExecResult = await Gateway.exec(
-          'chmod 644 ' + target + '; bm install -p ' + target + ' -d -u 100; echo ' + MARK_INSTALL,
-          60000, MARK_INSTALL);
-        if (!/\bfail|error|denied|not\s+allow|9568/i.test(retry.out)) {
-          insOut = retry.out;
-          // 落空则继续走下面的失败分支，把两次输出一起报给用户
-        } else {
-          insOut = insOut + ' | 重试：' + retry.out;
-        }
+    // 安装命令按「先裸装、再逐级降级」排列 —— 这个顺序是参照 quietstart 的实测结果定的：
+    //   ① bm install -p <path>                      重签成用户自己的华为签名时，这条就能过
+    //   ② bm install -p <path> -d                   未重签的社区链 debug 包
+    //   ③ chmod 644 + bm install -p <path> -d -u 100  路径不可读 / userId 相关的兜底
+    //
+    // 1.2.7 的教训：当时把三条路径**全部**绑死了 -d，于是社区链包怎么试都报
+    // 9568257，而真正能跑通重签包的裸命令一次都没被执行过 —— 判断错了方向，
+    // 却因为降级链里没有裸装这一路而始终看不到反证。
+    const okRe: RegExp = /install\s+bundle\s+successfully/i;
+    const badRe: RegExp = /\bfail|error|denied|not\s+allow|9568/i;
+    const attempts: string[] = [
+      'bm install -p ' + target,
+      'bm install -p ' + target + ' -d',
+      'chmod 644 ' + target + '; bm install -p ' + target + ' -d -u 100'
+    ];
+    let insOut: string = '';
+    for (let i = 0; i < attempts.length; i++) {
+      emit(pick('install', 82 + i * 3, i === 0 ? '安装工作模块' : '换参数重试（第 ' + (i + 1) + ' 路）'));
+      const attempt: ExecResult = await Gateway.exec(
+        'ls -ln ' + target + ' 2>&1; ' + attempts[i] + '; echo ' + MARK_INSTALL,
+        60000, MARK_INSTALL);
+      insOut = i === 0 ? attempt.out : insOut + ' | 第' + (i + 1) + '路：' + attempt.out;
+      if (okRe.test(attempt.out) || !badRe.test(attempt.out)) {
+        insOut = attempt.out;
+        break;
       }
-      if (/\bfail|error|denied|not\s+allow|9568/i.test(insOut)) {
-        // 最后一搏：只用 -d，不带 -u（个别机型 userId 100 反而会拒）
-        emit(pick('install', 90, '再次尝试（仅 -d）'));
-        const last: ExecResult = await Gateway.exec(
-          'bm install -p ' + target + ' -d; echo ' + MARK_INSTALL, 60000, MARK_INSTALL);
-        if (!/\bfail|error|denied|not\s+allow|9568/i.test(last.out)) {
-          insOut = last.out;
-        } else {
-          insOut = insOut + ' | 仅-d：' + last.out;
-        }
-      }
-      if (/\bfail|error|denied|not\s+allow|9568/i.test(insOut)) {
-        await this.sh('rm -f ' + target, 20000);
-        throw new Error('工作模块安装被拒：' + insOut.trim().slice(-400));
-      }
+    }
+    if (badRe.test(insOut) && !okRe.test(insOut)) {
+      await this.sh('rm -f ' + target, 20000);
+      const trustRoot: boolean = /9568257|pkcs7|verify\s+pkcs7/i.test(insOut);
+      throw new Error('工作模块安装被拒：' + insOut.trim().slice(-400) +
+        (trustRoot
+          ? '｜本机 bms 只信任华为签名，这个包是 OpenHarmony 社区链 —— 请改用你自有证书重签的'
+            + '安装包（tools/resign-hap.py 或小白调试助手），主包与工作模块要同一套签名'
+          : ''));
     }
 
     // 安装后必须再确认一次：bm install 的退出码不可信，只有 bm dump 查到
