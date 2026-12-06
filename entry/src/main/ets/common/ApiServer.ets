@@ -1,4 +1,4 @@
-﻿import { socket } from '@kit.NetworkKit';
+import { socket } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';
 import { display } from '@kit.ArkUI';
 import { bundleManager } from '@kit.AbilityKit';
@@ -103,7 +103,7 @@ export class ApiServer {
   async stop(): Promise<void> {
     if (this.srv !== null) {
       try {
-        await this.srv.close();
+        this.srv.off('connect');
       } catch (e) {
       }
       this.srv = null;
@@ -336,6 +336,15 @@ export class ApiServer {
     if (path === '/v1/file/read') {
       const r: ExecResult = await Gateway.readFile(req.path === undefined ? '' : req.path);
       return this.execJson(r);
+    }
+    if (path === '/v1/file/base64') {
+      const p: string = req.path === undefined ? '' : req.path;
+      if (p.length === 0) {
+        return '{"ok":false,"error":"缺少 path"}';
+      }
+      const b64: string = await Gateway.pullBase64(p);
+      return '{"ok":' + (b64.length > 0 ? 'true' : 'false') + ',"size":' + String(b64.length)
+        + ',"base64":' + JSON.stringify(b64) + '}';
     }
     if (path === '/v1/file/write') {
       const r: ExecResult = await Gateway.writeFile(req.path === undefined ? '' : req.path,

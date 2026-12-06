@@ -1,0 +1,15 @@
+# 构建产物
+.hvigor/
+entry/build/
+build/
+*.hap.tmp
+
+# 依赖
+oh_modules/
+node_modules/
+
+# 本地环境
+.idea/
+.DS_Store
+*.log
+local.properties
