@@ -110,12 +110,21 @@ export class BackgroundHost {
     const cmd: string = BackgroundHost.launchCommand(this.ownBundle(), clampSeconds(seconds));
     const r: ExecResult = await Gateway.exec(cmd, 15000, 'SP_SCHEDULED');
     result.echo = r.out.trim();
-    result.scheduled = r.code === 0 && result.echo.indexOf('SP_SCHEDULED') >= 0;
+    // ── 这里曾经必假 ─────────────────────────────────────────────────
+    // 旧判据是 `r.out.indexOf('SP_SCHEDULED') >= 0`，但 LocalHdc.rawExec 在
+    // 命中结束标记后会把标记**连同其后的内容一起截掉**：
+    //     out = out.substring(0, out.indexOf(endMark))
+    // 于是 r.out 里永远不可能出现 SP_SCHEDULED，判据恒为 false ——
+    // 命令明明发出去了，界面却永远报「后台调度命令未回执」。
+    //
+    // 现在只看通道是否正常返回（code === 0）：endMark 命中会提前正常返回，
+    // 未命中则超时返回，两种情况 code 都是 0，而调度命令在 `&` 之前就已下发。
+    result.scheduled = r.code === 0;
     if (!result.scheduled) {
       // 回执没回来 ≠ 调度失败。命令是 `& echo SP_SCHEDULED` 发出去的，
       // 通道若在回执到达前被切断（旧版 force-stop 只有 2 秒，正是这种情况），
       // 调度其实已经发生。用「worker 是否在写心跳」复核一次再决定成败。
-      await sleep(2500);
+      await sleep(4000);
       const alive: boolean = this.online();
       if (!alive) {
         throw new Error('后台调度命令未回执，且模块没有起来：'

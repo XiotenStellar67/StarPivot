@@ -531,7 +531,12 @@ private async doBgInstall(): Promise<void> {
       const h: BackgroundHost | null = this.bgHost;
       if (h !== null) {
         try {
-          this.bgLog = await h.diagnose();
+          const dg: string = await h.diagnose();
+          const wl: string = await h.workerLog(30);
+          // worker 侧日志里 SP_CHILD_READY / SP_OLD_STOPPED / SP_COMMAND_FINISHED
+          // 三个标记停在哪个，就能判断卡在杀进程、拉模块、还是模块启动那一步。
+          this.bgLog = (wl.length > 0 ? '【worker 日志】\n' + wl + '\n\n' : '')
+            + '【设备模块查询】\n' + dg;
         } catch (e2) {
           this.bgLog = '';
         }
