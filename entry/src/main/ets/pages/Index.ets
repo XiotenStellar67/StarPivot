@@ -522,10 +522,25 @@ private async doBgInstall(): Promise<void> {
       await host.activate(secs, (p: InstallProgress) => {
         this.onInstallProgress(p);
       });
-      this.bgMsg = '已调度：6 秒后本界面自动退出（不是崩溃），接口转由后台模块托管。'
-        + '之后用客户端直连 127.0.0.1 端口即可。';
+      this.bgMsg = '已调度。本界面将在 1 秒后主动退出（正常退出，不是崩溃），'
+        + '端口让给后台模块，接口继续在 127.0.0.1 上提供服务。';
       this.bgDetail = '';
       this.bgPercent = 100;
+      // 主动退出，不用 force-stop：
+      // terminateSelf() 销毁 UIAbility，进程随之退出，监听 socket 关闭，
+      // 端口真正释放出来给 worker —— 这才是「让位」，不是「被杀」。
+      const ui: common.UIAbilityContext =
+        this.getUIContext().getHostContext() as common.UIAbilityContext;
+      setTimeout(() => {
+        try {
+          this.api.stop();
+        } catch (e) {
+        }
+        try {
+          ui.terminateSelf();
+        } catch (e) {
+        }
+      }, 1200);
     } catch (e) {
       this.bgMsg = '激活失败：' + (e as Error).message;
       // 失败时自动跑一次诊断，把 bm dump 的真实结果摊开 ——

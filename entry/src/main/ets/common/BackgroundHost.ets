@@ -190,18 +190,19 @@ export class BackgroundHost {
    * 最后一行 `aa test` 才是真正的后台体：拉起 entry_test 里的无界面 worker。
    */
   static launchCommand(bundle: string, seconds: number): string {
-    // ── 时序是这里唯一重要的事 ────────────────────────────────────────
-    // 旧实现是 `sleep 2; aa force-stop <bundle>; aa test ...`：
-    //   · aa force-stop 杀掉的正是**当前正在点按钮的这个 app**；
-    //   · 2 秒后硬杀，命令通道先于回执被切断 → 界面报「后台调度命令未回执」；
-    //   · 进程被强杀 → 用户看到的是「闪退」。
-    // 两件事同一个病根：自杀太早。
+    // ── 退出方式：自己退，不靠被杀 ────────────────────────────────────
+    // 以前是 `sleep 2; aa force-stop <bundle>` —— 用强杀来结束自己，代价是：
+    //   · 多任务里留下一个已死应用的空白卡片；
+    //   · 端口只能等进程被系统回收才释放，和 worker 抢同一个端口。
     //
-    // 现在把延迟拉到 GRACE 秒，并且先让最外层立即 echo 回执：
-    //   t=0     外层 & echo SP_SCHEDULED  → 回执返回，界面显示「已调度，X 秒后退出」
-    //   t=GRACE aa force-stop <bundle>    → 释放端口、结束旧界面
-    //   t=+1    aa test 拉起 worker       → 由它接管 HTTP 网关
-    const GRACE: number = 6;
+    // 现在分工是：
+    //   t=0     外层立即回执，界面提示「即将退出」
+    //   t≈1.2s  主界面自己调 terminateSelf()（正常销毁 UIAbility）
+    //           进程随之退出 → 监听 socket 关闭 → 端口释放
+    //   t=4s    兜底 aa force-stop（若主界面因故没退干净，这一步收尾；
+    //           已经退了的话它就是空操作，不会留下额外痕迹）
+    //   t=5s    aa test 拉起 worker，此时端口已经空出来了
+    const GRACE: number = 4;
     const inner: string =
       'echo SP_CHILD_READY; sleep ' + GRACE + '; ' +
       'aa force-stop ' + bundle + '; echo SP_OLD_STOPPED; ' +
