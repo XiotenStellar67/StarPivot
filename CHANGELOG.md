@@ -1,5 +1,37 @@
 > 面向使用者的完整对比（含行为变化与升级注意）见各版本的 `docs/更新说明-相对X.md`。
 
+## 1.2.7 — 2026-12-06
+
+### 9568257 根因：`bm install` 少了 `-d`
+
+三次都报 `fail to verify pkcs7 file`，但包本身是好的（离线 `verify-app` 一直
+success，两包证书指纹 / profile / extra field 逐项对比都对称）。差的是调用方式：
+
+| 通道 | 谁调 bms | debug 标志 |
+|---|---|---|
+| `hdc install` | hdcd(root) | **自动带**（内部置 isDebug） |
+| 应用内 `bm install` | bm 命令行(uid 2000) | **默认不带** |
+
+worker 用 debug 证书链 + `profile.type=debug`。不传 `-d` 时 bms 按 **release**
+规则验这份 pkcs7，debug profile 里的 `debug-info`/`device-ids` 在 release 校验
+路径下解析不了 → 直接报 pkcs7 失败。这就是「主包（hdc 装）能上、worker（app 内
+bm 装）上不去」的真正原因。
+
+```diff
+- bm install -p <path>
++ bm install -p <path> -d
+```
+
+- 首次安装加 `-d`
+- 撞 9568269 的重试：`-d -u 100`
+- 新增最后一搏：只 `-d` 不带 `-u`（个别机型 userId 100 会拒），三路输出一起回传
+
+### 附带：release 签名版 worker（备选）
+
+`worker-release-experimental.hap`：`app.debug` 改 `false`、`buildMode` 改
+`release`，用 `OpenHarmonyProfileRelease.pem` + `app-distribution-type:
+os_integration` 重签。若 `-d` 仍不被认，可走 release 校验路径。
+
 ## 1.2.6 — 2026-12-06
 
 ### 9568269 → 9568257：后缀修好了，卡到签名校验

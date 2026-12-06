@@ -295,7 +295,11 @@ export class WorkerInstaller {
     // 先把目标文件的权限/属主一起打出来：这条命令的输出是 install 失败时
     // 唯一能判断「到底是路径错还是权限错」的证据，成功时那两行无害可忽略。
     const ins: ExecResult = await Gateway.exec(
-      'ls -ln ' + target + ' 2>&1; bm install -p ' + target + '; echo ' + MARK_INSTALL,
+      // -d/--debug 是必需的：worker 用 debug 证书链 + debug profile 签名，
+      // 不传 -d 时 bm 按 release 规则去验这份 pkcs7，结构对不上就报
+      // 9568257 "fail to verify pkcs7 file"。hdc install 之所以能装主包，
+      // 是因为 hdcd 自己会带上 debug 标志；bm 命令行必须显式给。
+      'ls -ln ' + target + ' 2>&1; bm install -p ' + target + ' -d; echo ' + MARK_INSTALL,
       60000, MARK_INSTALL);
     let insOut: string = ins.out;
     // bm 失败时退出码不一定非零，只能看输出关键字
@@ -306,13 +310,24 @@ export class WorkerInstaller {
       if (pathInvalid) {
         emit(pick('install', 86, '首次被拒，按可读权限重试'));
         const retry: ExecResult = await Gateway.exec(
-          'chmod 644 ' + target + '; bm install -p ' + target + ' -u 100; echo ' + MARK_INSTALL,
+          'chmod 644 ' + target + '; bm install -p ' + target + ' -d -u 100; echo ' + MARK_INSTALL,
           60000, MARK_INSTALL);
         if (!/\bfail|error|denied|not\s+allow|9568/i.test(retry.out)) {
           insOut = retry.out;
           // 落空则继续走下面的失败分支，把两次输出一起报给用户
         } else {
           insOut = insOut + ' | 重试：' + retry.out;
+        }
+      }
+      if (/\bfail|error|denied|not\s+allow|9568/i.test(insOut)) {
+        // 最后一搏：只用 -d，不带 -u（个别机型 userId 100 反而会拒）
+        emit(pick('install', 90, '再次尝试（仅 -d）'));
+        const last: ExecResult = await Gateway.exec(
+          'bm install -p ' + target + ' -d; echo ' + MARK_INSTALL, 60000, MARK_INSTALL);
+        if (!/\bfail|error|denied|not\s+allow|9568/i.test(last.out)) {
+          insOut = last.out;
+        } else {
+          insOut = insOut + ' | 仅-d：' + last.out;
         }
       }
       if (/\bfail|error|denied|not\s+allow|9568/i.test(insOut)) {
