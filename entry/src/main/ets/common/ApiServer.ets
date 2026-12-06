@@ -95,7 +95,29 @@ export class ApiServer {
       return;
     }
     const s: socket.TCPSocketServer = socket.constructTCPSocketServerInstance();
-    await s.listen({ address: '127.0.0.1', port: port });
+    // ── 必须重试 ──────────────────────────────────────────────────────
+    // 后台模块是被 force-stop 主界面之后才起来的，主界面原来那个监听 socket
+    // 刚随进程消失，端口往往还处在释放过程中。一次 listen 失败就放弃的话，
+    // 表现就是「worker 明明起来了、心跳也在写，接口却连不上」。
+    // 这里给 12 秒窗口（500ms × 24），足够覆盖端口释放。
+    let lastErr: Error | null = null;
+    let bound: boolean = false;
+    for (let i = 0; i < 24; i++) {
+      try {
+        await s.listen({ address: '127.0.0.1', port: port });
+        bound = true;
+        break;
+      } catch (e) {
+        lastErr = e as Error;
+        this.logger('端口 ' + port + ' 暂不可用（第 ' + (i + 1) + ' 次）：'
+          + (lastErr.message !== undefined ? lastErr.message : String(lastErr)));
+        await new Promise<void>((resolve: () => void) => { setTimeout(resolve, 500); });
+      }
+    }
+    if (!bound) {
+      throw new Error('端口 ' + port + ' 在 12 秒内始终不可用：'
+        + (lastErr !== null && lastErr.message !== undefined ? lastErr.message : '未知原因'));
+    }
     s.on('connect', (client: socket.TCPSocketConnection) => {
       this.serve(client);
     });

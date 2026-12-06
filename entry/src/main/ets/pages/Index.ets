@@ -515,6 +515,9 @@ private async doBgInstall(): Promise<void> {
     this.bgPercent = 0;
     this.bgDetail = '';
     try {
+      // 让后台模块拿到的是「此刻」的配置：开关、端口、令牌、shell。
+      // 少这一步，worker 起来后可能读到上一轮的旧值而拒绝监听。
+      await this.saveApi(this.apiOn);
       const secs: number = Number.parseInt(this.bgSeconds) || 0;
       await host.activate(secs, (p: InstallProgress) => {
         this.onInstallProgress(p);
@@ -830,7 +833,7 @@ private async doBgInstall(): Promise<void> {
       if (this.apiOn) {
         await this.api.stop();
         this.apiOn = false;
-        this.saveApi(false);
+        await this.saveApi(false);
       }
     } catch (e) {
       this.log('关闭时异常：' + e);
@@ -1354,14 +1357,16 @@ private async doBgInstall(): Promise<void> {
     }
   }
 
-  private saveApi(on: boolean): void {
+  private async saveApi(on: boolean): Promise<void> {
     try {
       const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const store = preferences.getPreferencesSync(ctx, { name: 'starpivot' });
       store.putSync('apiOn', on);
       store.putSync('apiPort', this.num(this.apiPort, 18790));
       store.putSync('apiShell', this.shellOn);
-      store.flush();
+      // flush() 是异步落盘：不 await 的话，后台模块可能在本进程被 force-stop
+      // 之前读不到最新配置，于是「接口开关明明开着，worker 却说没开」。
+      await store.flush();
     } catch (e) {
     }
   }
@@ -1487,18 +1492,18 @@ private async doBgInstall(): Promise<void> {
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
     const mp: number = this.num(this.hdcManual, 0);
     await LocalHdc.setManualPort(ctx, mp);
-    this.saveApi(this.apiOn);
+    await this.saveApi(this.apiOn);
     if (this.apiOn) {
       await this.api.stop();
       try {
         await this.api.start(this.num(this.apiPort, 18790), this.token);
         this.api.setShell(this.shellOn);
         this.apiOn = true;
-        this.saveApi(true);
+        await this.saveApi(true);
         this.toast('端口已应用：网关 ' + this.num(this.apiPort, 18790) + ' · hdcd ' + (mp > 0 ? mp : '自动'));
       } catch (e) {
         this.apiOn = false;
-        this.saveApi(false);
+        await this.saveApi(false);
         this.toast('网关端口启动失败，可能被占用');
       }
     } else {
@@ -2246,10 +2251,10 @@ private async doBgInstall(): Promise<void> {
         await this.api.start(this.num(this.apiPort, 18790), this.token);
         this.api.setShell(this.shellOn);
         this.apiOn = true;
-        this.saveApi(true);
+        await this.saveApi(true);
       } catch (e) {
         this.apiOn = false;
-        this.saveApi(false);
+        await this.saveApi(false);
         this.log('网关启动失败: ' + JSON.stringify(e));
         this.toast('网关启动失败，端口可能被占用');
       }
