@@ -29,10 +29,31 @@
 - 版本号 1.2.1（1002001）→ 1.3.0（1003000）。工作模块清单里的 `versionCode` 必须与主包一致，
   升级时两个模块要一起重新构建（`build-all.sh` 已自动处理）。
 
+### 构建修复（首次成功出 release 包）
+
+1.3.0 的代码在 `--release` 下**编译不过**，两条：
+
+- `ApiServer.stop()` 调用 `TCPSocketServer.close()`，该类型没有这个方法
+  （`10505001 Property 'close' does not exist on type 'TCPSocketServer'`），
+  改为 `off('connect')`；
+- `XS工具箱/entry/src/main/ets/pages/Index.ets` 的 `probePath()` 用了
+  `e as BusinessError` 却没 import（`10505001 Cannot find name 'BusinessError'`），补上。
+
+同时补回重构时漏掉的路由：
+
+- `/v1/file/base64` 在 1.3.0 丢掉了，但 `Gateway.pullBase64()` 一直在，
+  属于「能力在、路由没接」。补回后网关恢复到 **45 条端点**。
+
+> 站点此前对外提供的 1.3.0 是 `buildMode: debug` 的产物（`debug: true`），
+> 不是正式发行包。本次 `scripts/build-all.sh --sign --release` 是 1.3.0 的
+> 第一个成功 release 构建，`hap-sign-tool verify-app` 已验签通过。
+
 ### 注意
 
 - 工作模块**必须调试签名**才装得上；AGC 上架包会被系统以「应用来源不受信任」拒装 worker；
 - 后台运行的真机行为尚未在有设备的机器上回归，首次使用请按 `docs/后台运行.md` 自查。
+- 六个工具页已下放到独立客户端 **XS工具箱**（`XS工具箱/`，`com.StPvt.tools.xs` 1.0.0），
+  星枢本体只保留「终端」。
 
 ## 1.2.1 — 2026-11-22
 
