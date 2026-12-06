@@ -519,12 +519,23 @@ private async doBgInstall(): Promise<void> {
       await host.activate(secs, (p: InstallProgress) => {
         this.onInstallProgress(p);
       });
-      this.bgMsg = '已调度。本界面将在约 2 秒后被结束，接口转为后台托管';
+      this.bgMsg = '已调度：6 秒后本界面自动退出（不是崩溃），接口转由后台模块托管。'
+        + '之后用客户端直连 127.0.0.1 端口即可。';
       this.bgDetail = '';
       this.bgPercent = 100;
     } catch (e) {
       this.bgMsg = '激活失败：' + (e as Error).message;
+      // 失败时自动跑一次诊断，把 bm dump 的真实结果摊开 ——
+      // 「识别不到」到底是没装、还是查询语法不对，只有系统输出能回答。
       this.bgDetail = '';
+      const h: BackgroundHost | null = this.bgHost;
+      if (h !== null) {
+        try {
+          this.bgLog = await h.diagnose();
+        } catch (e2) {
+          this.bgLog = '';
+        }
+      }
       this.bgBusy = false;
     }
   }

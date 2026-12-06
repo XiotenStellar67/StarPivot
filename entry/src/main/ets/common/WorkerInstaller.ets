@@ -160,25 +160,55 @@ export class WorkerInstaller {
 
   /** 设备上是否已注册 entry_test（可选校验 versionCode） */
   async isInstalled(versionCode: number = 0): Promise<boolean> {
+    // ── 这里曾经是本项目最致命的 bug ───────────────────────────────────
+    // 旧代码发的是： bm dump -n <bundle> -m entry_test
+    // `-m` 在多数 HarmonyOS 固件上不是合法选项 —— 命令直接非零退出，
+    // 于是 isInstalled() 永远返回 false。表现就是：worker 明明装好了、
+    // 系统里也查得到，app 却一口咬定「没有后台模块」，点了没反应。
+    //
+    // quietstart 的写法是 bm dump -n <bundle>（不带 -m），再在输出里找模块名。
+    // 这里照做，并把三种查法依次降级，任何一种命中就算装着。
+    const bundle: string = this.ownBundle();
+
+    // ① 全量 dump（最可靠，quietstart 验证过的写法）
+    const full: ExecResult = await Gateway.exec(
+      'bm dump -n ' + bundle + ' 2>&1', 20000);
+    const fullOut: string = full.out + (full.err !== undefined ? full.err : '');
+    if (fullOut.indexOf(WORKER_MODULE) >= 0) {
+      return true;
+    }
+
+    // ② -m 精确查（个别固件才支持，能查到时输出更小）
+    const one: ExecResult = await Gateway.exec(
+      'bm dump -n ' + bundle + ' -m ' + WORKER_MODULE + ' 2>&1', 20000);
+    const oneOut: string = one.out + (one.err !== undefined ? one.err : '');
+    if (oneOut.indexOf(WORKER_MODULE) >= 0) {
+      return true;
+    }
+
+    // ③ 进程侧兜底：模块跑起来过就会留下进程/Ability 记录
+    const ps: ExecResult = await Gateway.exec(
+      'ps -ef 2>/dev/null | grep -c ' + WORKER_MODULE, 15000);
+    if (ps.code === 0 && Number(ps.out.trim()) > 0) {
+      return true;
+    }
+
+    return false;
+  }
+
+  /**
+   * 诊断用：把 bm dump 的原始概览返回给界面。
+   * 「识别不到」时唯一能判断「到底装没装」的证据，直接展示给用户/日志。
+   */
+  async diagnose(): Promise<string> {
+    const bundle: string = this.ownBundle();
     const r: ExecResult = await Gateway.exec(
-      'bm dump -n ' + this.ownBundle() + ' -m ' + WORKER_MODULE, 20000);
-    if (r.code !== 0) {
-      return false;
-    }
-    const out: string = r.out;
-    if (out.indexOf(WORKER_MODULE) < 0) {
-      return false;
-    }
-    // 只要 bm dump 查得到这个模块，就算「装着」。
-    //
-    // 旧实现要求这里的 versionCode 与内嵌清单**完全相等**，否则判定没装、
-    // 进而触发应用内自装 —— 而自装在华为商用设备上必然被信任根拒（9568257）。
-    // 于是「用户已手动装好 worker、只是版本号与主包清单差一位」被当成没装，
-    // 直接掉进那条注定失败的路径：装了却依然显示激活失败。
-    //
-    // worker 与主包同 bundle，能装进来就说明签名已过系统校验；versionCode
-    // 不一致只说明它来自另一个版本，进程照样能起、心跳照样能写，不该阻断。
-    return true;
+      'echo "== bundle: ' + bundle + ' =="; '
+      + 'bm dump -n ' + bundle + ' 2>&1 | head -c 1200; echo; '
+      + 'echo "== 模块名出现次数 =="; '
+      + 'bm dump -n ' + bundle + ' 2>&1 | grep -o ' + WORKER_MODULE + ' | wc -l',
+      30000);
+    return (r.out + (r.err !== undefined ? r.err : '')).trim();
   }
 
   /**

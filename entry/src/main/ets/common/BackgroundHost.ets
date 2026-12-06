@@ -112,7 +112,16 @@ export class BackgroundHost {
     result.echo = r.out.trim();
     result.scheduled = r.code === 0 && result.echo.indexOf('SP_SCHEDULED') >= 0;
     if (!result.scheduled) {
-      throw new Error('后台调度命令未回执：' + (r.err.length > 0 ? r.err : result.echo.slice(-200)));
+      // 回执没回来 ≠ 调度失败。命令是 `& echo SP_SCHEDULED` 发出去的，
+      // 通道若在回执到达前被切断（旧版 force-stop 只有 2 秒，正是这种情况），
+      // 调度其实已经发生。用「worker 是否在写心跳」复核一次再决定成败。
+      await sleep(2500);
+      const alive: boolean = this.online();
+      if (!alive) {
+        throw new Error('后台调度命令未回执，且模块没有起来：'
+          + (r.err.length > 0 ? r.err : result.echo.slice(-200)));
+      }
+      result.scheduled = true;
     }
     onProgress(pickProgress('done', 100, '已调度，界面即将关闭'));
     return result;
@@ -135,6 +144,11 @@ export class BackgroundHost {
     } catch (e) {
     }
     removeQuietly(this.stopPath());
+  }
+
+  /** 透传安装器诊断：bm dump 的原始概览，用于判断「识别不到」的真因 */
+  async diagnose(): Promise<string> {
+    return this.installer.diagnose();
   }
 
   /** 读工作模块日志尾部，用于排查「命令发出去了但没起来」 */
@@ -167,9 +181,22 @@ export class BackgroundHost {
    * 最后一行 `aa test` 才是真正的后台体：拉起 entry_test 里的无界面 worker。
    */
   static launchCommand(bundle: string, seconds: number): string {
+    // ── 时序是这里唯一重要的事 ────────────────────────────────────────
+    // 旧实现是 `sleep 2; aa force-stop <bundle>; aa test ...`：
+    //   · aa force-stop 杀掉的正是**当前正在点按钮的这个 app**；
+    //   · 2 秒后硬杀，命令通道先于回执被切断 → 界面报「后台调度命令未回执」；
+    //   · 进程被强杀 → 用户看到的是「闪退」。
+    // 两件事同一个病根：自杀太早。
+    //
+    // 现在把延迟拉到 GRACE 秒，并且先让最外层立即 echo 回执：
+    //   t=0     外层 & echo SP_SCHEDULED  → 回执返回，界面显示「已调度，X 秒后退出」
+    //   t=GRACE aa force-stop <bundle>    → 释放端口、结束旧界面
+    //   t=+1    aa test 拉起 worker       → 由它接管 HTTP 网关
+    const GRACE: number = 6;
     const inner: string =
-      'echo SP_CHILD_READY; sleep 2; ' +
+      'echo SP_CHILD_READY; sleep ' + GRACE + '; ' +
       'aa force-stop ' + bundle + '; echo SP_OLD_STOPPED; ' +
+      'sleep 1; ' +
       'aa test -b ' + bundle + ' -m ' + WORKER_MODULE +
       ' -s unittest ' + WORKER_RUNNER +
       ' -s mode ' + WORKER_MODE +
