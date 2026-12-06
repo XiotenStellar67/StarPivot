@@ -472,7 +472,9 @@ struct Index {
   }
 
   /** 只装模块，不启动：先用它确认「装得上」，再点激活 */
-  private async doBgInstall(): Promise<void> {
+    /** 内置自装入口。界面已不再暴露（应用不能自签名，机内 bm install 必被信任根拒），
+   *  仅保留给「主包已重签成用户自有签名」的场景，可临时接回按钮使用。 */
+private async doBgInstall(): Promise<void> {
     const host: BackgroundHost | null = this.bgHost;
     if (host === null || this.bgBusy) {
       return;
@@ -2375,13 +2377,9 @@ struct Index {
         // ---- 操作 ----
         Column({ space: 10 }) {
           Row({ space: 8 }) {
-            Button('安装工作模块')
-              .layoutWeight(1).height(42).backgroundColor(CARD2).fontColor(TEXT)
-              .fontSize(fsz(12)).enabled(!this.bgBusy)
-              .onClick(() => { this.doBgInstall(); })
             Button('激活后台')
-              .layoutWeight(1).height(42).backgroundColor(ACCENT).fontColor(ON_ACCENT)
-              .fontSize(fsz(12)).enabled(!this.bgBusy)
+              .layoutWeight(1).height(46).backgroundColor(ACCENT).fontColor(ON_ACCENT)
+              .fontSize(fsz(14)).fontWeight(FontWeight.Bold).enabled(!this.bgBusy)
               .onClick(() => { this.doBgActivate(); })
           }
           .width('100%')
@@ -2415,9 +2413,9 @@ struct Index {
         // ---- 机制说明 ----
         Column({ space: 6 }) {
           Text('它是怎么跑的').fontSize(fsz(13)).fontWeight(FontWeight.Bold).fontColor(TEXT)
-          Text('1. 工作模块（entry_test）以 rawfile 内嵌在主包里，首次激活时由 shell（uid 2000）用 bm install 装到本机；')
+          Text('1. 后台模块（entry_test）装一次就好：用小白调试助手或 hdc 手动装，应用自己签不了名，不再在机内搬运；')
             .fontSize(fsz(11)).fontColor(MUTED)
-          Text('2. 启动命令走 /bin/nohup /bin/setsid 脱离当前会话，再 aa force-stop 杀掉本应用、aa test 拉起工作模块；')
+          Text('2. 点「激活后台」只用一条命令：nohup setsid aa test 拉起模块，再 force-stop 本界面，接口转由模块托管；')
             .fontSize(fsz(11)).fontColor(MUTED)
           Text('3. 工作模块没有界面、没有图标、不在最近任务里；它每 2 秒写一次心跳文件，本页靠心跳判断在线；')
             .fontSize(fsz(11)).fontColor(MUTED)

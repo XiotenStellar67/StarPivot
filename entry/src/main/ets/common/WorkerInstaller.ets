@@ -169,22 +169,24 @@ export class WorkerInstaller {
     if (out.indexOf(WORKER_MODULE) < 0) {
       return false;
     }
-    if (versionCode <= 0) {
-      return true;
-    }
-    // bm dump 的模块段里带 versionCode；解析不到就退化成「装着就算过」
-    const found: RegExpMatchArray | null = out.match(/"versionCode"\s*:\s*(\d+)/);
-    if (found === null) {
-      return true;
-    }
-    return Number(found[1]) === versionCode;
+    // 只要 bm dump 查得到这个模块，就算「装着」。
+    //
+    // 旧实现要求这里的 versionCode 与内嵌清单**完全相等**，否则判定没装、
+    // 进而触发应用内自装 —— 而自装在华为商用设备上必然被信任根拒（9568257）。
+    // 于是「用户已手动装好 worker、只是版本号与主包清单差一位」被当成没装，
+    // 直接掉进那条注定失败的路径：装了却依然显示激活失败。
+    //
+    // worker 与主包同 bundle，能装进来就说明签名已过系统校验；versionCode
+    // 不一致只说明它来自另一个版本，进程照样能起、心跳照样能写，不该阻断。
+    return true;
   }
 
   /**
    * 确保设备上装着与本包一致的工作模块。
    * @returns true = 这次真的传输并安装过；false = 命中回执，直接跳过
    */
-  async ensure(onProgress: (p: InstallProgress) => void): Promise<boolean> {
+  async ensure(onProgress: (p: InstallProgress) => void,
+              allowSelfInstall: boolean = false): Promise<boolean> {
     // percent 单调兜底：任何阶段的估算抖动都不许让界面进度条往回缩
     let lastPct: number = 0;
     const emit = (p: InstallProgress): void => {
@@ -197,14 +199,24 @@ export class WorkerInstaller {
     };
 
     const m: WorkerManifest = await this.manifest();
-    emit(pick('check', 4, '校验清单与已装模块'));
+    emit(pick('check', 4, '检查后台模块'));
 
-    // 快速路径：回执哈希一致 且 模块确实注册在案 → 什么都不用做。
-    // 注意 && 是短路的：回执不符时这次 isInstalled 根本不会发命令，
-    // 所以「安装路径上」本来就只有安装后那一次 isInstalled，没有多余往返可省。
-    if (this.installedHash() === m.sha256 && await this.isInstalled(m.versionCode)) {
-      emit(pick('done', 100, '工作模块已是当前版本，跳过传输'));
+    // ── 主路径：模块在系统里就直接用 ──────────────────────────────────
+    // 只看「bm dump 查不查得到」，不看回执哈希、不看 versionCode。
+    // 手动装的 worker 根本不会有本应用写的回执，旧逻辑因此每次都判「没装」，
+    // 然后去走那条在华为设备上注定失败的自装路径。
+    if (await this.isInstalled(m.versionCode)) {
+      emit(pick('done', 100, '模块已就绪，直接连接'));
       return false;
+    }
+
+    // ── 没装：不在这里替用户装 ────────────────────────────────────────
+    // 应用自己签不了名，机内 bm install 会被 bms 的信任根拒（9568257）。
+    // 与其白等 40 秒再报一个看不懂的错，不如把该做的事直接说清楚。
+    if (!allowSelfInstall) {
+      throw new Error('设备上还没有后台模块（' + WORKER_MODULE + '）。'
+        + '请先手动装一次 worker HAP —— 主包先装、worker 后装，两者签名要一致；'
+        + '装好后再点「激活后台」，它会直接连上（不再需要等待安装）。');
     }
 
     emit(pick('stage', 6, '读取内嵌模块'));
