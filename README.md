@@ -13,7 +13,7 @@
 > 1.2.7.1 在 1.2.2 基础上内建**后台常驻**：界面被划掉或被系统回收后，本机网关继续服务。
 > 后台工作模块内嵌在主包里，用户仍然只装一个包；首次激活约 20 秒。
 > 长时任务保活（概览页「连接与保活」）完整保留，两条路互不干扰。
-> 详见 [`docs/发行说明-1.2.7.1.md`](docs/发行说明-1.2.3.md) 与 [`docs/后台运行.md`](docs/后台运行.md)。
+> 详见 [`docs/发行说明-1.2.7.1.md`](docs/发行说明-1.2.7.1.md) 与 [`docs/后台运行.md`](docs/后台运行.md)。
 
 ---
 
@@ -137,14 +137,32 @@ $env:DEVECO_HOME = "D:\Program Files\Huawei\DevEco Studio"
 
 ### 安装
 
-```powershell
-hdc install -r <已签名的 hap>
+发布包是 **OpenHarmony 社区签名**（`com.starpivot.xs`）。它能通过 `hdc` 调试通道
+装上，但**华为商用设备的 bms 只信任华为 CA** —— 应用内「安装工作模块」这条路要求
+主包与工作模块用**同一套你自己的华为签名**，社区链必然被拒（`9568257`）。
+
+三种装法，按你的条件选：
+
+| 方式 | 怎么做 | 能用到什么 |
+|---|---|---|
+| **小白调试助手**（推荐） | 登录你自己的华为账号 →「选择 HAP」装主包 → 再装 `worker-x.y.z.hap`（顺序不能反）。自动重签内外两层，不用 DevEco/SDK/命令行 | 全部功能，含「后台常驻」 |
+| **hdc 命令行** | `hdc install -r StarPivot-x.y.z-signed.hap`，再 `hdc install worker-x.y.z.hap` | 大部分机型可用；部分固件对第三方签名收得紧 |
+| **长时任务** | 只装主包，「概览」页打开后台常驻 | 后台不被冻结；**划卡即停** |
+
+换签名链（用你自己的证书重签内外两层）有两种做法，都不需要重新编译：
+
+```sh
+# A. 对已发布包做后处理
+python3 tools/resign-hap.py --hap StarPivot-1.2.7.1-signed.hap \
+  --cer debug.cer --p7b debug.p7b --keystore debug.p12 --alias debugKey
+
+# B. 从源码构建时直接用你的材料
+./scripts/build-all.sh --sign --release --signkit=my-kit
 ```
 
-未签名的 HAP 不能装机。签名方式二选一：
-
-1. DevEco Studio 的自动签名（需登录华为账号，会写入 `build-profile.json5` 的 `signingConfigs`）；
-2. 你的调试证书 + profile（设备 UDID 需在 profile 的 `debug-info.device-ids` 里）。
+> ⚠️ 换签名链等于换应用身份：新包**不能覆盖升级**社区签名的旧包，必须先卸载，
+> 卸载会清掉 token、hdc key、PIN、主题、端口配置。完整步骤见
+> [`docs/华为设备签名指引.md`](docs/华为设备签名指引.md)。
 
 ### PC broker（可选）
 
@@ -226,7 +244,7 @@ node broker.js          # 监听 127.0.0.1:18791
 5. 接口文档以 `docs/接口调用.md` 与 `ApiServer.ets` 为准；接口页的内联说明为速查版。
 6. 仅在 MatePad 11.5 S（SLG-W50，OpenHarmony 7.0.0.111，API 26）上实测；其它机型未验证。
 7. 后台保活在平板上走的是 `location` 类型长时任务，必须有定位授权；`taskKeeping` 在非 PC 设备上缺少 ACL 权限，属正常失败，不是 Bug。
-8. 构建工程的**全路径不能含中文**（hvigor 限制，报  0306003 Invalid project path）。放在中文目录里请先改名成纯英文路径再构建。
+8. 构建工程的**全路径不能含中文**（hvigor 限制，报 0306003 Invalid project path）。放在中文目录里请先改名成纯英文路径再构建。
 
 ---
 
