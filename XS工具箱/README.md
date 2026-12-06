@@ -4,7 +4,7 @@
 
 **包名** `com.StPvt.tools.xs` ｜ **版本** 1.0.0（versionCode 1000000）｜ **平台** HarmonyOS / OpenHarmony，API 12+ ｜ **许可** MIT
 
-需要先装 **星枢 StarPivot ≥ 1.2.2**（推荐 1.3.0）。
+需要先装 **星枢 StarPivot ≥ 1.2.2**（当前发布版 1.2.7.1）。
 
 ---
 
