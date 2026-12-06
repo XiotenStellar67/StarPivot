@@ -240,6 +240,7 @@ struct Index {
   @State appBusy: boolean = false;
 
   @State apiOn: boolean = false;
+  @State configWriteError: string = '';
 
   // ---------- 后台常驻（1.2.3 融合：无界面 worker 托管网关）----------
   private bgHost: BackgroundHost | null = null;
@@ -517,19 +518,39 @@ private async doBgInstall(): Promise<void> {
     this.bgDetail = '';
     try {
       // 让后台模块拿到的是「此刻」的配置：开关、端口、令牌、shell。
-      // 少这一步，worker 起来后可能读到上一轮的旧值而拒绝监听。
       await this.saveApi(this.apiOn);
+
+      // ── 关键：自动申请长时任务 ────────────────────────────────────
+      // 长时任务（Continuous Task）是后台能活的前提。以前只有用户手动
+      // 打开「后台保活」开关才会申请，而激活后台这条路上从来没申请过 ——
+      // 于是 keepAlive 一直是空，进程一切后台就被挂起，用户从多任务划掉
+      // 就直接没了。这里无条件申请，不再依赖那个开关。
+      const ui0: common.UIAbilityContext =
+        this.getUIContext().getHostContext() as common.UIAbilityContext;
+      if (!KeepAlive.isRunning()) {
+        try {
+          const kr: KeepResult = await KeepAlive.start(ui0);
+          this.keepOn = kr.ok;
+          this.keepMode = kr.mode;
+          this.keepMsg = kr.msg;
+          this.api.setKeepAlive(kr.mode);
+          this.saveKeep(kr.ok);
+          this.log(kr.ok ? ('后台保活已开启（' + kr.mode + '）') : ('后台保活失败：' + kr.msg));
+          if (!kr.ok) {
+            this.bgDetail = '长时任务申请被系统拒绝：' + kr.msg;
+          }
+        } catch (e) {
+          this.log('申请长时任务异常：' + (e as Error).message);
+        }
+      }
+
       const secs: number = Number.parseInt(this.bgSeconds) || 0;
       await host.activate(secs, (p: InstallProgress) => {
         this.onInstallProgress(p);
       });
       this.bgMsg = '已调度。本界面将在 1 秒后主动退出（正常退出，不是崩溃），'
         + '端口让给后台模块，接口继续在 127.0.0.1 上提供服务。';
-      this.bgDetail = '';
       this.bgPercent = 100;
-      // 主动退出，不用 force-stop：
-      // terminateSelf() 销毁 UIAbility，进程随之退出，监听 socket 关闭，
-      // 端口真正释放出来给 worker —— 这才是「让位」，不是「被杀」。
       const ui: common.UIAbilityContext =
         this.getUIContext().getHostContext() as common.UIAbilityContext;
       setTimeout(() => {
@@ -542,24 +563,10 @@ private async doBgInstall(): Promise<void> {
         } catch (e) {
         }
       }, 1200);
+      this.bgBusy = false;
     } catch (e) {
       this.bgMsg = '激活失败：' + (e as Error).message;
-      // 失败时自动跑一次诊断，把 bm dump 的真实结果摊开 ——
-      // 「识别不到」到底是没装、还是查询语法不对，只有系统输出能回答。
-      this.bgDetail = '';
-      const h: BackgroundHost | null = this.bgHost;
-      if (h !== null) {
-        try {
-          const dg: string = await h.diagnose();
-          const wl: string = await h.workerLog(30);
-          // worker 侧日志里 SP_CHILD_READY / SP_OLD_STOPPED / SP_COMMAND_FINISHED
-          // 三个标记停在哪个，就能判断卡在杀进程、拉模块、还是模块启动那一步。
-          this.bgLog = (wl.length > 0 ? '【worker 日志】\n' + wl + '\n\n' : '')
-            + '【设备模块查询】\n' + dg;
-        } catch (e2) {
-          this.bgLog = '';
-        }
-      }
+      this.bgPercent = 0;
       this.bgBusy = false;
     }
   }
@@ -719,10 +726,11 @@ private async doBgInstall(): Promise<void> {
     this.keepBusy = true;
     if (v) {
       this.keepMsg = '申请中…';
-      const granted: boolean = await this.askLocation();
-      if (!granted) {
-        this.log('定位未授权：跳过 location，改用其它长时任务类型');
-      }
+      // 这里原来先 await this.askLocation() 申请定位权限。
+      // 但 location 模式已在 1.2.7.17 从 MODES 里移除（它会永久挂起，让整个
+      // 申请链卡死），剩下的 multiDeviceConnection/dataTransfer/taskKeeping
+      // 都不需要定位权限。这行留下只有一个后果：点开关先弹定位授权，
+      // 没授权就一直停在这一句上，界面永远显示「申请中…」，开关不落位。
       const r: KeepResult = await KeepAlive.start(ctx);
       this.keepOn = r.ok;
       this.keepMode = r.mode;
@@ -1374,25 +1382,45 @@ private async doBgInstall(): Promise<void> {
   }
 
   private async saveApi(on: boolean): Promise<void> {
+    const portNum: number = this.num(this.apiPort, 18790);
+
+    // ── 第一件：写 base 级共享配置文件 ────────────────────────────────
+    // 必须独立于 preferences，且放在前面。
+    // 实测 hilog：PreferencesJsKit 返回 401 "The context is invalid"
+    // （failed to get current ability），一旦它在同一个 try 里先抛，
+    // 后面的写文件就被整体跳过 —— worker 于是永远读不到配置。
+    // 这里先把不依赖 ability 状态的那一份写出去。
+    try {
+      const ctx0 = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const cfg: ApiConfig = new ApiConfig();
+      cfg.apiOn = on;
+      cfg.apiPort = portNum;
+      cfg.token = this.token;
+      cfg.apiShell = this.shellOn;
+      cfg.updatedAt = Date.now();
+      const json: string = JSON.stringify(cfg);
+      // UIAbilityContext.filesDir 是**模块级**（haps/entry/files），
+      // ApplicationContext.filesDir 才是 base 级（files/）。
+      // worker 跑在 entry_test 模块，它自己的 filesDir 也在模块级，
+      // 但状态文件证明它能写 base 级 —— 两处都写，worker 两处都读。
+      writeTextAtomic(ctx0.getApplicationContext().filesDir + '/' + API_CONFIG_FILE, json);
+      writeTextAtomic(ctx0.filesDir + '/' + API_CONFIG_FILE, json);
+      this.configWriteError = '';
+    } catch (e) {
+      this.configWriteError = '写共享配置失败：' + (e as Error).message;
+      this.log(this.configWriteError);
+    }
+
+    // ── 第二件：写 preferences（同模块内自测用，失败不影响上面那份）────
     try {
       const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const store = preferences.getPreferencesSync(ctx, { name: 'starpivot' });
       store.putSync('apiOn', on);
-      store.putSync('apiPort', this.num(this.apiPort, 18790));
+      store.putSync('apiPort', portNum);
       store.putSync('apiShell', this.shellOn);
       await store.flush();
-
-      // ── 同时写一份到 base 级 files 目录 ──────────────────────────────
-      // preferences 是按模块隔离的（haps/entry/preferences），worker 在
-      // entry_test 模块里读不到它。files 是 base 级共享，worker 能读。
-      const cfg: ApiConfig = new ApiConfig();
-      cfg.apiOn = on;
-      cfg.apiPort = this.num(this.apiPort, 18790);
-      cfg.token = this.token;
-      cfg.apiShell = this.shellOn;
-      cfg.updatedAt = Date.now();
-      writeTextAtomic(ctx.filesDir + '/' + API_CONFIG_FILE, JSON.stringify(cfg));
     } catch (e) {
+      this.log('写 preferences 失败：' + (e as Error).message);
     }
   }
 
@@ -1445,6 +1473,30 @@ private async doBgInstall(): Promise<void> {
    * 探活。health() 只测通道；ident / devInfo 各要起一次进程，
    * 已经有值就不再重复取，除非 force（用户手动点重连 / 切换连接方式）。
    */
+  /** 给任意 Promise 套一个上限，超时返回 fallback 而不抛异常。
+   *  用来把「可能永远不返回」的网络/握手操作变成有界等待。 */
+  private withTimeout<T>(p: Promise<T>, ms: number, fallback: T): Promise<T> {
+    return new Promise<T>((resolve: (v: T) => void) => {
+      let done: boolean = false;
+      const timer: number = setTimeout(() => {
+        if (done) { return; }
+        done = true;
+        resolve(fallback);
+      }, ms);
+      p.then((v: T) => {
+        if (done) { return; }
+        done = true;
+        clearTimeout(timer);
+        resolve(v);
+      }).catch(() => {
+        if (done) { return; }
+        done = true;
+        clearTimeout(timer);
+        resolve(fallback);
+      });
+    });
+  }
+
   /** 重连：先强制断开旧会话再握手；鉴权失败时自动轮换密钥，重新申请调试授权 */
   private async reconnectNow(): Promise<void> {
     if (this.linkBusy) {
@@ -1455,8 +1507,22 @@ private async doBgInstall(): Promise<void> {
     this.channel = '重新连接…';
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
     try {
-      await LocalHdc.reconnect(ctx, false);
-      await this.checkBroker(true);
+      // 这两个 await 原本都没有超时。LocalHdc.reconnect 要建 TCP 并做鉴权握手，
+      // checkBroker 还要走一次 HTTP 探活，任何一步卡住（设备掉线、hdcd 没响应、
+      // 调试授权窗口没点），linkBusy 就一直为 true，按钮看起来「点了卡住」——
+      // 既不完成也不报错。这里给整条链一个总超时，到点就明确告知。
+      const guarded: boolean = await this.withTimeout<boolean>(
+        (async (): Promise<boolean> => {
+          await LocalHdc.reconnect(ctx, false);
+          await this.checkBroker(true);
+          return true;
+        })(), 15000, false);
+      if (!guarded) {
+        this.channel = '连接超时';
+        this.toast('连接超时（15 秒无响应）：检查设备是否在线、调试授权是否已允许');
+        this.log('重连超时：15 秒内未完成握手');
+        return;
+      }
       if (this.brokerOk) {
         this.toast('已重新连接 · ' + this.channel);
         return;

@@ -28,7 +28,23 @@ export interface KeepResult {
 const TAG: string = 'KeepAlive';
 const DOMAIN: number = 0x0000;
 const REFRESH_MS: number = 240000;
-const MODES: string[] = ['taskKeeping', 'location', 'dataTransfer'];
+/**
+ * 长时任务类型，按"对手机端远程控制最贴切 + 最可能被批"排序。
+ *
+ * 这里必须用字符串数组 —— SDK 里 startBackgroundRunning 有三个重载，
+ * 枚举版要 (ctx, bgMode, wantAgent)，字符串版是 (ctx, bgModes: string[], wantAgent)，
+ * 传 [m] 走的是后者，类型是对的。
+ *
+ * 为什么不放 location：实测 startBackgroundRunning(ctx, ['location'], ...) 会**卡住**，
+ * 既不 resolve 也不 reject（在等运行时授权弹窗）。它排在哪一档，后面的档就全都
+ * 轮不到执行，界面也永远停在"申请中"。这一档对"手机远程控制"也没有实际意义 ——
+ * 我们不需要定位，不该为了保活去骗一个定位权限。
+ */
+const MODES: string[] = [
+  'multiDeviceConnection',
+  'dataTransfer',
+  'taskKeeping'
+];
 
 export class KeepAlive {
   private static running: boolean = false;
@@ -96,9 +112,6 @@ export class KeepAlive {
         KeepAlive.msg = '已申请 ' + m + ' 长时任务';
         if (m === 'dataTransfer') {
           KeepAlive.arm();
-        }
-        if (m === 'location') {
-          KeepAlive.startLocWatch();
         }
         hilog.info(DOMAIN, TAG, 'continuous task started: %{public}s', m);
         const ok: KeepResult = { ok: true, mode: m, msg: KeepAlive.msg };

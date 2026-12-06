@@ -1,4 +1,4 @@
-import { abilityDelegatorRegistry } from '@kit.TestKit';
+import { abilityDelegatorRegistry, Driver } from '@kit.TestKit';
 import { preferences } from '@kit.ArkData';
 import { common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
@@ -84,6 +84,45 @@ class HeadlessWorker {
       this.clearStop();
 
       // 心跳先起来：哪怕后面托管网关失败，主模块也能看到「活着但在报错」
+      // ── 拉起 UiTest 守护进程 ──────────────────────────────────────
+      // 这是从轻启（quietstart）身上学到的、之前漏掉的一环。
+      //
+      // 只要调一次 Driver.create()，UiTest 框架就会拉起一个独立的
+      // `uitest start-daemon <bundle>@<pid>@<uid>@<n>` 进程（PPID=1，
+      // 属 shell uid，不在应用的任务栈里）。轻启的 worker 一进循环就做这件事，
+      // 它的日志里能看到：
+      //   Subscribe uitest.api.caller.publish#com.tonghongxiang.quietstart@...
+      //
+      // 我们之前完全没有这一步，worker 只是一个裸的 ArkTS 事件循环，
+      // 系统眼里它就是个"没有 UI 的普通进程"，退到后台随时可能被收回。
+      // 挂上 UiTest 会话之后，进程归属变成调试会话，后台存活优先级不一样。
+      //
+      // 用 try 包住：某些设备/模式下 UiTest 初始化可能失败（日志里会有
+      // `persist.ace.testmode.enabled is not set` 的告警），失败不能拖垮 worker，
+      // 毕竟 HTTP 服务本身不依赖它。
+      // 实测第一次必然失败：worker 刚起来时 uitest 服务的 apiCaller 还没 publish，
+      // Driver.create() 内部会 WaitForPublishedCaller 卡满 5 秒然后抛
+      //   17000006 ipc connection is dead
+      // 轻启能成功是因为它的 TestRunner 先进 startAbility 拉起主应用、再等 1 秒，
+      // 给了 uitest 服务足够的发布时间。我们照做：延迟 + 多次重试。
+      // 每一次尝试之间隔 2 秒，最多 6 次（合计约 12 秒），全部失败也不影响 HTTP 服务。
+      for (let attempt = 1; attempt <= 6; attempt++) {
+        try {
+          const uiDriver: Driver = Driver.create();
+          if (uiDriver) {
+            console.info('[' + TAG + '] uitest daemon armed on attempt ' + attempt);
+            break;
+          }
+        } catch (e) {
+          const de: BusinessError = e as BusinessError;
+          console.warn('[' + TAG + '] Driver.create() attempt ' + attempt +
+            ' failed: ' + de.code + ' ' + de.message);
+        }
+        await new Promise<void>((resolve: () => void) => {
+          setTimeout(() => { resolve(); }, 2000);
+        });
+      }
+
       this.heartbeatTimer = setInterval(() => {
         try {
           this.saveStatus();
@@ -142,9 +181,25 @@ class HeadlessWorker {
     // 于是 token / port 全是空 —— 之前状态文件里那句
     // "读不到网关配置，仅维持心跳" 就是这么来的。
     // files 目录是 base 级共享，主模块和 worker 都看得见同一份。
+    // 主模块可能在两处落盘：base 级 files/ 和模块级 haps/entry/files/。
+    // 同 bundle 同 UID，两条路径 worker 都读得到。
+    const cfgPaths: string[] = [
+      this.ctx.filesDir + '/' + API_CONFIG_FILE,
+      '/data/app/el2/100/base/com.starpivot.xs/haps/entry/files/' + API_CONFIG_FILE
+    ];
+    let raw: string = '';
+    for (const p of cfgPaths) {
+      try {
+        const t: string = fs.readTextSync(p);
+        if (t.length > 0) {
+          raw = t;
+          this.logLine('读到了共享配置：' + p);
+          break;
+        }
+      } catch (e) {
+      }
+    }
     try {
-      const cfgPath: string = this.ctx.filesDir + '/' + API_CONFIG_FILE;
-      const raw: string = fs.readTextSync(cfgPath);
       if (raw.length > 0) {
         const cfg: ApiConfig = JSON.parse(raw) as ApiConfig;
         on = cfg.apiOn === true;
@@ -174,9 +229,30 @@ class HeadlessWorker {
       }
     }
 
+    // ── 兜底：跨模块取 entry 的 context 读它自己的 preferences ──────────
+    // preferences 按模块隔离，但同 bundle 内可以 createModuleContext('entry')
+    // 拿到主模块的 context，用它 getPreferences('starpivot') 读到的才是
+    // 主界面真正写进去的那一份。这条路不依赖主模块有没有写文件。
+    if (!got) {
+      try {
+        const entryCtx: common.Context = this.ctx.createModuleContext('entry');
+        const store2: preferences.Preferences =
+          await preferences.getPreferences(entryCtx, PREFS);
+        on = store2.getSync('apiOn', false) as boolean;
+        port = store2.getSync('apiPort', 18790) as number;
+        token = store2.getSync('token', '') as string;
+        shell = store2.getSync('apiShell', false) as boolean;
+        got = on || token.length > 0;
+        this.logLine('网关配置来自 entry 模块 preferences：on=' + on + ' port=' + port
+          + ' tokenLen=' + token.length + ' shell=' + shell);
+      } catch (e) {
+        this.logLine('entry 模块 context 读取失败：' + (e as Error).message);
+      }
+    }
+
     if (!got) {
       this.status.state = 'waiting';
-      this.status.message = '读不到网关配置（共享文件与 preferences 都为空），仅维持心跳';
+      this.status.message = '读不到网关配置（共享文件 / 本模块 preferences / entry 模块 preferences 全为空），仅维持心跳';
       this.saveStatus();
       return;
     }

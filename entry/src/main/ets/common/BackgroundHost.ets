@@ -36,7 +36,20 @@ const WORKER_LOG: string = '/data/local/tmp/starpivot-worker.log';
  *
  * 给到 12 小时（MAX_RUN_SECONDS 的上限也是 12 小时），足够覆盖一个工作日。
  */
-const WORKER_WAIT: number = 43200;
+/**
+ * aa test 的等待秒数。
+ *
+ * 踩过的坑：参考实现 quietstart 用 -w 3，我照着改成 3 —— 结果 **worker 当场死掉**，
+ * XS 工具箱整个连不上。原因是我们这个 worker 的存活依赖 aa test 这条命令本身：
+ * quietstart 的 worker 靠 UiTest 事件驱动、能被事件重新唤醒，而我们的 worker 是
+ * 一个靠自己事件循环撑着的 HTTP 服务，aa test 一退出，承载它的进程就被收走了。
+ *
+ * 所以这里必须是一个"足够长"的值。它带来的副作用是 aa test 进程会长期存在，
+ * 但它已经被 setsid 摘到独立会话、输出重定向进日志文件，不会在多任务里显示成
+ * 可交互窗口 —— 用户在最近任务里看到的那张卡，是主应用自己的 mission，可以放心划掉，
+ * 划掉它不会把 worker 带走（worker 不在主应用的任务栈里）。
+ */
+const WORKER_WAIT: number = 8;
 
 export class LaunchResult {
   installed: boolean = false;
@@ -216,6 +229,21 @@ export class BackgroundHost {
     //           已经退了的话它就是空操作，不会留下额外痕迹）
     //   t=5s    aa test 拉起 worker，此时端口已经空出来了
     const GRACE: number = 4;
+    // ── uitest 守护进程 ────────────────────────────────────────────
+    // 这一步是从轻启身上实测挖出来的，也是「后台被系统收走」的关键。
+    //
+    // uitest start-daemon 是 /system/bin/uitest 提供的命令，注释就写
+    // "start the test process"。它接受一个 token：
+    //     <bundle>@<pid>@<uid>@<n>
+    // 调用后系统会拉起一个独立进程：
+    //     shell  44139  1  uitest start-daemon com.starpivot.xs@43387@20020427@1
+    // 注意 PPID=1 且属 shell uid —— 它不在应用的任务栈里，也不挂在 aa test 下面。
+    // 有了它，worker 里的 Driver.create() 才能连上 apiCaller；
+    // 没有它，Driver.create() 每次都卡满 5 秒然后抛 17000006 ipc connection is dead。
+    //
+    // 它依赖 worker 的 pid，所以顺序必须是：aa test 先跑起来 → 取 pid/uid → 再启 daemon。
+    // 因此 aa test 必须后台化（&），否则 shell 会阻塞在它上面永远走不到后面那步。
+    // 最后用 wait 收住，保证 setsid 会话不会提前散掉。
     const inner: string =
       'echo SP_CHILD_READY; sleep ' + GRACE + '; ' +
       'aa force-stop ' + bundle + '; echo SP_OLD_STOPPED; ' +
@@ -223,7 +251,23 @@ export class BackgroundHost {
       'aa test -b ' + bundle + ' -m ' + WORKER_MODULE +
       ' -s unittest ' + WORKER_RUNNER +
       ' -s mode ' + WORKER_MODE +
-      ' -s seconds ' + seconds + ' -w ' + WORKER_WAIT + '; ' +
+      ' -s seconds ' + seconds + ' -w ' + WORKER_WAIT + ' >/dev/null 2>&1 & ' +
+      // 等 aa test 自己走完 -w 那 8 秒。关键认知：uitest start-daemon 不是我们
+      // 手动拉起来的，而是 aa test 在 -w 到期、命令收尾时自动接管的——
+      // 轻启的命令里根本没有 uitest 这一行，它那个 daemon 是框架自己起的
+      // （实测时间戳：aa test 01:25:43 启动，daemon 01:25:45 出现，正好 -w:3 到期）。
+      // 而 -w 43200 会让 aa test 永远挂着，收尾永远不发生，daemon 也就永远不出现。
+      // 之前手动 uitest start-daemon 能成功、自动却不行，就是因为压根没走到那一步。
+      'wait $AA; ' +
+      'echo SP_TEST_FINISHED; ' +
+      // 兜底：万一框架没接管（不同版本行为可能不同），再手动补一次。
+      'W=$(pidof ' + bundle + '); ' +
+      'U=$(ps -o uid -p $W 2>/dev/null | tail -1); ' +
+      'if [ -n "$W" ] && [ -n "$U" ]; then ' +
+      'if ps -ef 2>/dev/null | grep -q "uitest start-daemon ' + bundle + '"; then ' +
+      'echo SP_UITEST_DAEMON_AUTO; ' +
+      'else uitest start-daemon ' + bundle + '@$W@$U@1; echo SP_UITEST_DAEMON_MANUAL; fi; ' +
+      'fi; ' +
       'echo SP_COMMAND_FINISHED';
     return "/bin/nohup /bin/setsid /bin/sh -c '" + inner + "' </dev/null >" + WORKER_LOG +
       ' 2>&1 & echo SP_SCHEDULED';

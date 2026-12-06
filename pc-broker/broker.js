@@ -17,7 +17,7 @@ const { spawn } = require('child_process');
 
 const HOST_PORT = Number(process.env.STARZUKU_PORT || 18791);
 const HDC = process.env.HDC ||
-  'D:/Program Files/Huawei/DevEco Studio/sdk/default/openharmony/toolchains/hdc.exe';
+  process.env.HOME + '/.cache/com.example.hap_installer/hdc_tools/hdc';
 let SN = process.env.STARZUKU_SN || '';
 const VERSION = '0.1';
 
