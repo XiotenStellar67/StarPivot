@@ -215,7 +215,12 @@ export class WorkerInstaller {
     const sizeTotal: number = hap.byteLength;
     emit(pick('stage', 8, '编码 ' + humanBytes(sizeTotal) + ' 待传输'));
 
-    const target: string = '/data/local/tmp/starpivot-worker-' + m.sha256.substring(0, 12);
+    // 后缀 .hap 是硬性要求，不是命名习惯：
+    // bm install 在 BundleInstallChecker 里会用 CheckFileType(path, ".hap") 校验后缀，
+    // 不匹配直接返回 ERR_APPEXECFWK_INSTALL_FILE_PATH_INVALID（9568269 /
+    // "install file path invalid"）。这个错看着像路径或权限问题，实际是后缀问题 ——
+    // 之前用 sha256 前 12 位做文件名且不带后缀，任何设备上都必然被拒。
+    const target: string = '/data/local/tmp/starpivot-worker-' + m.sha256.substring(0, 12) + '.hap';
     const b64: string = new util.Base64Helper().encodeToStringSync(hap);
     const tmp: string = target + '.b64';
     const total: number = Math.ceil(b64.length / TRANSFER_CHUNK);
@@ -326,7 +331,9 @@ export class WorkerInstaller {
 
     // 临时文件即用即删。这一步没有折进上一条 bm dump：isInstalled 的返回语义就是
     // 「装没装」，把 rm 混进去会污染它的输出解析，省下的 100 ms 不值得。
-    await this.sh('rm -f ' + target, 20000);
+    // 清本次目标，外加历史遗留：早期版本写的临时文件没有 .hap 后缀，
+    // 名字全是 starpivot-worker-<sha前12>，装成功后一并扫掉，别留在 /data/local/tmp。
+    await this.sh('rm -f ' + target + ' /data/local/tmp/starpivot-worker-*', 20000);
     try {
       writeTextAtomic(this.receiptPath(), m.sha256);
     } catch (e) {

@@ -4,16 +4,16 @@
 > 供设备上的其它应用调用；自带界面，1.2.2 起本体只保留终端，其余工具能力由随版本发布的
 > **XS工具箱（`com.StPvt.tools.xs`）** 演示并调用。
 
-**包名** `com.starpivot.xs` ｜ **版本** 1.2.4（versionCode 1002004）｜ **平台** HarmonyOS / OpenHarmony，API 12+，编译 SDK 26
+**包名** `com.starpivot.xs` ｜ **版本** 1.2.5（versionCode 1002005）｜ **平台** HarmonyOS / OpenHarmony，API 12+，编译 SDK 26
 
-**下载**：[v1.2.4 Release](https://github.com/XiotenStellar67/StarPivot/releases/tag/v1.2.4) ｜
-`StarPivot-1.2.4-signed.hap`（1.13 MB）+ `XSTools-1.0.0-signed.hap`（659 KB，配套界面） ｜
+**下载**：[v1.2.5 Release](https://github.com/XiotenStellar67/StarPivot/releases/tag/v1.2.5) ｜
+`StarPivot-1.2.5-signed.hap`（1.13 MB）+ `XSTools-1.0.0-signed.hap`（659 KB，配套界面） ｜
 官网 [starpivot.shoumen.wang](https://starpivot.shoumen.wang/)
 
-> 1.2.4 在 1.2.2 基础上内建**后台常驻**：界面被划掉或被系统回收后，本机网关继续服务。
+> 1.2.5 在 1.2.2 基础上内建**后台常驻**：界面被划掉或被系统回收后，本机网关继续服务。
 > 后台工作模块内嵌在主包里，用户仍然只装一个包；首次激活约 20 秒。
 > 长时任务保活（概览页「连接与保活」）完整保留，两条路互不干扰。
-> 详见 [`docs/发行说明-1.2.4.md`](docs/发行说明-1.2.3.md) 与 [`docs/后台运行.md`](docs/后台运行.md)。
+> 详见 [`docs/发行说明-1.2.5.md`](docs/发行说明-1.2.3.md) 与 [`docs/后台运行.md`](docs/后台运行.md)。
 
 ---
 

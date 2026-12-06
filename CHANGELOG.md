@@ -1,5 +1,27 @@
 > 面向使用者的完整对比（含行为变化与升级注意）见各版本的 `docs/更新说明-相对X.md`。
 
+## 1.2.5 — 2026-12-06
+
+### 修复：9568269 的真根因是文件名缺 `.hap` 后缀
+
+1.2.4 判断成权限问题，判断错了。真机报错里 `ls -ln` 那行已经写明：
+
+```
+-IW-I--I-- 1 2000 2000 755003 ... /data/local/tmp/starpivot-worker-9f6c41bd65db
+                                                                          ↑ 无后缀
+```
+
+`bm install` 在 `BundleInstallChecker` 里先做 `CheckFileType(path, ".hap")`，
+后缀不匹配直接返回 `ERR_APPEXECFWK_INSTALL_FILE_PATH_INVALID`（9568269）。
+目标文件名由 sha256 前 12 位拼成且从不带后缀 —— 任何设备上都必然被拒，
+不是权限、也不是某台机器的问题。
+
+- 目标文件名补 `.hap`（核心修复）
+- 安装成功后 `rm -f /data/local/tmp/starpivot-worker-*`，清掉历史无后缀残留
+- 保留 1.2.4 的防御：`umask 022` + 显式 `chmod 644`（bms 以 system/uid 1000
+  做 `access(F_OK)`，0600/uid 2000 读不到）、install 前 `ls -ln` 打权限、
+  撞 9568269 时自动 `bm install ... -u 100` 重试
+
 ## 1.2.4 — 2026-12-06
 
 两个真机问题，接口与界面结构不变。
