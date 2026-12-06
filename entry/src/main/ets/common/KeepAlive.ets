@@ -1,0 +1,230 @@
+import { common, wantAgent, WantAgent } from '@kit.AbilityKit';
+import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
+import { geoLocationManager } from '@kit.LocationKit';
+import { BusinessError } from '@kit.BasicServicesKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
+
+/**
+ * 后台保活：向系统申请「长时任务」（Continuous Task）。
+ *
+ * 依次尝试三种类型，谁先成功就用谁：
+ *  1. taskKeeping   —— 计算类保活。PC / 2in1 原生可用；平板、手机属受限类型，
+ *                      需要 ACL 权限 KEEP_BACKGROUND_RUNNING_SYSTEM，普通应用拿不到，会失败。
+ *  2. location      —— 定位类。需要用户在弹窗里授权定位（模糊或精确），
+ *                      授权后平板也能稳定拿到长时任务。星枢本身不用定位，
+ *                      只订阅定位事件维持任务，坐标不保存、不上传、不写日志。
+ *  3. dataTransfer  —— 数据传输类。不需要额外授权，但系统要求持续有进展，
+ *                      超过 10 分钟无更新会被撤销，所以每 4 分钟刷新一次。
+ *
+ * 申请成功后通知栏会出现一条无提示音的常驻通知（长时任务的强制要求，点它回应用）。
+ */
+
+export interface KeepResult {
+  ok: boolean;
+  mode: string;
+  msg: string;
+}
+
+const TAG: string = 'KeepAlive';
+const DOMAIN: number = 0x0000;
+const REFRESH_MS: number = 240000;
+const MODES: string[] = ['taskKeeping', 'location', 'dataTransfer'];
+
+export class KeepAlive {
+  private static running: boolean = false;
+  private static mode: string = '';
+  private static msg: string = '';
+  private static timer: number = -1;
+  private static ctx: common.UIAbilityContext | null = null;
+  private static locOn: boolean = false;
+  private static fixCount: number = 0;
+
+  static isRunning(): boolean {
+    return KeepAlive.running;
+  }
+
+  static currentMode(): string {
+    return KeepAlive.mode;
+  }
+
+  static lastMsg(): string {
+    return KeepAlive.msg;
+  }
+
+  static locationFixes(): number {
+    return KeepAlive.fixCount;
+  }
+
+  private static buildAgent(ctx: common.UIAbilityContext): Promise<WantAgent> {
+    const info: wantAgent.WantAgentInfo = {
+      wants: [{
+        bundleName: ctx.abilityInfo.bundleName,
+        abilityName: ctx.abilityInfo.name
+      }],
+      actionType: wantAgent.OperationType.START_ABILITY,
+      requestCode: 12122,
+      actionFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG]
+    };
+    return wantAgent.getWantAgent(info);
+  }
+
+  /** 申请保活；失败时 ok=false，msg 里带每种类型的错误码，便于真机排查 */
+  static async start(ctx: common.UIAbilityContext): Promise<KeepResult> {
+    KeepAlive.ctx = ctx;
+    if (KeepAlive.running) {
+      const r: KeepResult = { ok: true, mode: KeepAlive.mode, msg: '已在运行（' + KeepAlive.mode + '）' };
+      return r;
+    }
+    let agent: WantAgent | null = null;
+    try {
+      agent = await KeepAlive.buildAgent(ctx);
+    } catch (e) {
+      const err = e as BusinessError;
+      KeepAlive.msg = '创建通知代理失败：' + err.message;
+      hilog.error(DOMAIN, TAG, 'getWantAgent failed: %{public}s', JSON.stringify(err));
+      const r: KeepResult = { ok: false, mode: '', msg: KeepAlive.msg };
+      return r;
+    }
+
+    const errs: string[] = [];
+    for (let i = 0; i < MODES.length; i++) {
+      const m: string = MODES[i];
+      try {
+        await backgroundTaskManager.startBackgroundRunning(ctx, [m], agent);
+        KeepAlive.running = true;
+        KeepAlive.mode = m;
+        KeepAlive.msg = '已申请 ' + m + ' 长时任务';
+        if (m === 'dataTransfer') {
+          KeepAlive.arm();
+        }
+        if (m === 'location') {
+          KeepAlive.startLocWatch();
+        }
+        hilog.info(DOMAIN, TAG, 'continuous task started: %{public}s', m);
+        const ok: KeepResult = { ok: true, mode: m, msg: KeepAlive.msg };
+        return ok;
+      } catch (e) {
+        const err = e as BusinessError;
+        errs.push(m + ' → ' + err.code + ' ' + err.message);
+        hilog.warn(DOMAIN, TAG, 'start %{public}s failed: %{public}s', m, JSON.stringify(err));
+      }
+    }
+
+    KeepAlive.running = false;
+    KeepAlive.mode = '';
+    KeepAlive.msg = '系统拒绝：' + errs.join(' ；');
+    const bad: KeepResult = { ok: false, mode: '', msg: KeepAlive.msg };
+    return bad;
+  }
+
+  /** 关闭保活（系统同时撤掉常驻通知） */
+  static async stop(ctx: common.UIAbilityContext): Promise<KeepResult> {
+    KeepAlive.disarm();
+    KeepAlive.stopLocWatch();
+    if (!KeepAlive.running) {
+      KeepAlive.msg = '本来就没有在保活';
+      const r0: KeepResult = { ok: true, mode: '', msg: KeepAlive.msg };
+      return r0;
+    }
+    try {
+      await backgroundTaskManager.stopBackgroundRunning(ctx);
+      hilog.info(DOMAIN, TAG, 'continuous task stopped');
+      const r: KeepResult = { ok: true, mode: '', msg: '已关闭保活' };
+      return r;
+    } catch (e) {
+      // 任务可能已被系统撤销：报错但状态照样清掉，避免开关卡在「已开启」
+      const err = e as BusinessError;
+      hilog.warn(DOMAIN, TAG, 'stopBackgroundRunning failed: %{public}s', JSON.stringify(err));
+      const r: KeepResult = { ok: false, mode: '', msg: '关闭时系统报错：' + err.code + ' ' + err.message };
+      return r;
+    } finally {
+      KeepAlive.running = false;
+      KeepAlive.mode = '';
+    }
+  }
+
+  /** dataTransfer 需要持续进展，定时刷新一次 */
+  private static arm(): void {
+    KeepAlive.disarm();
+    KeepAlive.timer = setInterval(() => {
+      KeepAlive.refresh();
+    }, REFRESH_MS);
+  }
+
+  private static disarm(): void {
+    if (KeepAlive.timer >= 0) {
+      clearInterval(KeepAlive.timer);
+      KeepAlive.timer = -1;
+    }
+  }
+
+  private static async refresh(): Promise<void> {
+    const ctx: common.UIAbilityContext | null = KeepAlive.ctx;
+    if (!KeepAlive.running || ctx === null || KeepAlive.mode !== 'dataTransfer') {
+      return;
+    }
+    try {
+      await backgroundTaskManager.updateBackgroundRunning(ctx, ['dataTransfer']);
+      hilog.info(DOMAIN, TAG, 'continuous task refreshed');
+    } catch (e) {
+      const err = e as BusinessError;
+      KeepAlive.msg = '刷新失败（可能已被系统撤销）：' + err.code + ' ' + err.message;
+      hilog.warn(DOMAIN, TAG, 'refresh failed: %{public}s', JSON.stringify(err));
+    }
+  }
+
+  /** 定位只用来维持任务：低功耗、一分钟一次，回调里不取坐标 */
+  private static startLocWatch(): void {
+    if (KeepAlive.locOn) {
+      return;
+    }
+    try {
+      const req: geoLocationManager.LocationRequest = {
+        priority: geoLocationManager.LocationRequestPriority.LOW_POWER,
+        timeInterval: 60000,
+        distanceInterval: 0,
+        maxAccuracy: 0
+      };
+      geoLocationManager.on('locationChange', req, (loc: geoLocationManager.Location) => {
+        KeepAlive.fixCount = KeepAlive.fixCount + 1;
+      });
+      KeepAlive.locOn = true;
+      hilog.info(DOMAIN, TAG, 'location watch started');
+    } catch (e) {
+      const err = e as BusinessError;
+      hilog.warn(DOMAIN, TAG, 'location watch failed: %{public}s', JSON.stringify(err));
+    }
+  }
+
+  private static stopLocWatch(): void {
+    if (!KeepAlive.locOn) {
+      return;
+    }
+    try {
+      geoLocationManager.off('locationChange');
+    } catch (e) {
+    }
+    KeepAlive.locOn = false;
+  }
+
+  /** 回到前台时对账：以为自己开着、其实被系统撤了，就重新申请 */
+  static async reassert(ctx: common.UIAbilityContext): Promise<boolean> {
+    if (!KeepAlive.running) {
+      return false;
+    }
+    if (KeepAlive.mode === 'taskKeeping') {
+      return true;
+    }
+    try {
+      await backgroundTaskManager.updateBackgroundRunning(ctx, [KeepAlive.mode]);
+      return true;
+    } catch (e) {
+      const err = e as BusinessError;
+      hilog.warn(DOMAIN, TAG, 'reassert failed, retry start: %{public}s', JSON.stringify(err));
+      KeepAlive.running = false;
+      KeepAlive.mode = '';
+      const r: KeepResult = await KeepAlive.start(ctx);
+      return r.ok;
+    }
+  }
+}

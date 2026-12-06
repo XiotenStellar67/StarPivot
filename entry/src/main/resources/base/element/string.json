@@ -11,6 +11,10 @@
     {
       "name": "EntryAbility_label",
       "value": "星枢"
+    },
+    {
+      "name": "reason_location",
+      "value": "用于申请系统长时任务，避免后台被清理；不采集、不保存、不上传位置信息"
     }
   ]
 }

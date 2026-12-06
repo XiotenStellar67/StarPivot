@@ -1,27 +1,19 @@
 # StarPivot · 星枢
 
 > 把 HarmonyOS 的 **HDC / hdc shell（设备端 uid=2000 shell）** 能力封装成一套本地 HTTP 接口，
-> 供设备上的其它应用调用；同时自带图形界面，可直接操作截屏、进程、文件、应用与诊断。
+> 供设备上的其它应用调用；自带界面，1.2.2 起本体只保留终端，其余工具能力由随版本发布的
+> **XS工具箱（`com.StPvt.tools.xs`）** 演示并调用。
 
-**包名** `com.starpivot.xs` ｜ **版本** 1.3.0（versionCode 1003000）｜ **平台** HarmonyOS / OpenHarmony，API 12+，编译 SDK 26
+**包名** `com.starpivot.xs` ｜ **版本** 1.2.3（versionCode 1002003）｜ **平台** HarmonyOS / OpenHarmony，API 12+，编译 SDK 26
 
-**下载**：[v1.3.0 Release](https://github.com/XiotenStellar67/StarPivot/releases/tag/v1.3.0) ｜
-`StarPivot-1.3.0-signed.hap`（1.21 MB）+ `XSTools-1.0.0-signed.hap`（659 KB，配套客户端） ｜
+**下载**：[v1.2.3 Release](https://github.com/XiotenStellar67/StarPivot/releases/tag/v1.2.3) ｜
+`StarPivot-1.2.3-signed.hap`（1.13 MB）+ `XSTools-1.0.0-signed.hap`（659 KB，配套界面） ｜
 官网 [starpivot.shoumen.wang](https://starpivot.shoumen.wang/)
 
----
-
-## 装哪个
-
-1.3.0 起拆成两个应用，**能力全在星枢，界面可以只要一个**：
-
-| 应用 | 包名 | 装它有什么用 |
-|---|---|---|
-| **星枢 StarPivot** | `com.starpivot.xs` | 必需。拿 shell 身份、跑本机 HTTP 网关、自带终端与后台常驻 |
-| **XS工具箱** | `com.StPvt.tools.xs` | 可选。屏幕/进程/文件/应用/解锁/诊断六个图形页；自己没有任何权限，全靠连星枢 |
-
-只装星枢 → 用终端和 curl 调 45 条接口就够；想要图形界面点屏幕、翻文件，再装 XS工具箱，
-把星枢「接口」页的端口和令牌填进去即可。
+> 1.2.3 在 1.2.2 基础上内建**后台常驻**：界面被划掉或被系统回收后，本机网关继续服务。
+> 后台工作模块内嵌在主包里，用户仍然只装一个包；首次激活约 20 秒。
+> 长时任务保活（概览页「连接与保活」）完整保留，两条路互不干扰。
+> 详见 [`docs/发行说明-1.2.3.md`](docs/发行说明-1.2.3.md) 与 [`docs/后台运行.md`](docs/后台运行.md)。
 
 ---
 
@@ -43,11 +35,11 @@ StarPivot 通过两条路径拿到 `uid=2000(shell)` 的执行能力，再把能
 
 ## 二、能力一览
 
-> 下表前六项（屏幕/进程/文件/应用/解锁/诊断）在 1.3.0 已下放到 **XS工具箱**，
-> 星枢本体的「功能」页保留**终端**与**后台**两个子页；接口层完全一致，XS工具箱只是图形调用方。
+界面底栏四项：**概览 / 功能 / 接口 / 关于**。**1.2.2 起「功能」页只剩「终端」一项**，
+其余六个工具页（屏幕 / 进程 / 文件 / 应用 / 解锁 / 诊断）整体下放到独立客户端
+**XS工具箱（`com.StPvt.tools.xs`）**，走同一套本地 HTTP 接口，网关侧能力一个都没少。
 
-界面底栏四项：**概览 / 功能 / 接口 / 关于**。星枢本体「功能」页侧栏切换两个子页，
-下面一并列出 XS工具箱 提供的六个图形页（接口相同）：
+下表列的是**网关能力**，不是界面菜单：
 
 | 子页 | 能力 |
 |---|---|
@@ -58,18 +50,26 @@ StarPivot 通过两条路径拿到 `uid=2000(shell)` 的执行能力，再把能
 | 解锁 | 亮屏 → 上滑 → PIN 输入（PIN 只存本机，不接受外部传入） |
 | 诊断 | DFX 固定只读用例、崩溃列表/详情、沙箱隔离对照探测 |
 | 终端 | 任意 shell 命令，自带 cwd 维持、历史 50 条、输出上限 200 KB、单条 30 秒超时 |
-| 后台 | 无界面 worker 托管网关：界面被划掉/回收后接口仍然可用；装模块、激活、停止、看心跳与日志 |
+
+### XS工具箱（同版本发布的第二个 App）
+
+XS工具箱 是一个纯客户端：只有一个 `ohos.permission.INTERNET`，不含任何 shell / hidumper 代码，
+所有动作都发给本机 `127.0.0.1` 上的 StarPivot 网关执行。界面与星枢本体同款（无概览页）：
+宽屏左侧栏 / 窄屏底栏，一级入口是 功能 / 连接 / 关于，功能页含 屏幕 / 进程 / 文件 / 应用 / 解锁 / 诊断 / 终端。
+首次启动没配过令牌时会直接停在「连接」页，填端口 + 令牌即可，配置存在自己的 preferences 里。
+
+源码与发行包在仓库同级目录 `XS工具箱/`，说明见该目录的 `README.md`。
 
 **本地 HTTP 网关**：默认 `127.0.0.1:18790`，除 `/v1/ping` 外全部要求请求头 `X-StarPivot-Token`。
 令牌首次启动随机生成并持久化，可在「接口」页查看/复制。
 
-主要端点（完整列表见 App「接口」页）：
+主要端点（共 45 条，完整列表见 App「接口」页）：
 
 ```
 /v1/ping                 /v1/capabilities        /v1/device
 /v1/shell *              /v1/screen/capture      /v1/screen/tap|swipe|key|text
 /v1/ui/dump              /v1/process/list|kill|detail
-/v1/file/list|read|write|remove
+/v1/file/list|read|base64|write|remove
 /v1/app/list|detail|start|stop|install|uninstall|clean|shared|patch
 /v1/log/events|hilog|crash|crashDetail
 /v1/device/params|storage|top|udid|memory|cpu|cpufreq|cluster
@@ -77,6 +77,37 @@ StarPivot 通过两条路径拿到 `uid=2000(shell)` 的执行能力，再把能
 ```
 
 `*` `/v1/shell` **默认关闭**，需在「接口」页的「高危端点」开关里显式打开；打开后每次调用都会写审计日志。
+
+### 后台保活（1.2.2 新增）
+
+应用退到后台后会被系统冻结，网关随之停止响应。1.2.2 在「概览」页顶部加了一张**后台保活**卡片，
+打开后用系统的长时任务（continuous task）把进程钉在后台。三条路依次尝试，拿到哪条用哪条：
+
+| 顺序 | 类型 | 条件 | 说明 |
+|---|---|---|---|
+| 1 | `taskKeeping` | 仅 PC / 2in1 | 平板、手机上缺少 ACL 权限 `KEEP_BACKGROUND_RUNNING_SYSTEM`，必然失败，只作为 PC 侧首选 |
+| 2 | `location` | 需用户授权定位 | **平板/手机实际生效的那条**。定位回调只做计数，坐标不保存、不上传、不写日志 |
+| 3 | `dataTransfer` | 无需额外权限 | 兜底。系统规定「10 分钟无进展即撤销」，所以每 4 分钟调一次 `updateBackgroundRunning` 续期 |
+
+代价（必须知道）：
+
+- 开启后通知栏会挂一条**常驻通知**，这是长时任务的系统规定，无法隐藏；
+- 会弹一次定位授权。拒绝也能开，只是自动退到 `dataTransfer`，长期存活不如 `location` 稳；
+- 保活不是「永不死」。系统内存极端紧张、用户手动「强行停止」、省电模式主动清理时仍会被杀。
+
+### 加强后台与关闭
+
+同一张卡片里还有一个**加强后台**开关，打开后：
+
+1. 每 15 秒自检一次：长时任务被撤就重新申请，网关进程掉了就重新启动；
+2. AbilityStage 里启用 `appRecovery`（`ALWAYS_RESTART`），JS 崩溃、C++ 崩溃、冻屏被系统终止后自动重启并恢复页面栈；
+3. 每 4 分钟对长时任务续期，避免 `dataTransfer` 因「无进展」被撤销。
+
+边界要说清楚：HarmonyOS 不允许第三方应用在用户从任务列表**手动上滑清除**后自行拉起。
+加强后台覆盖的是崩溃、冻屏、系统资源管控终止与长时任务被撤销；被手动清除时由下次打开恢复网关与保活。
+
+设置面板底部是**关闭星枢**：二次确认后依次停长时任务、停本地网关、退出应用，状态落盘为关闭，
+下次启动不会偷跑后台任务。
 
 ---
 
@@ -138,20 +169,12 @@ node broker.js          # 监听 127.0.0.1:18791
 │     ├─ common/Gateway.ets      能力封装，PC / 本机两条通道统一
 │     ├─ common/LocalHdc.ets     免电脑直连 hdcd 的协议实现
 │     ├─ common/Broker.ets       PC broker 客户端
-│     ├─ common/BackgroundSpec.ets   后台契约（文件名 / 心跳窗口 / 状态结构）
-│     ├─ common/BackgroundHost.ets   后台常驻：装、启、停、读心跳
-│     ├─ common/WorkerInstaller.ets  内嵌 worker 的校验 / 传输 / bm install
+│     ├─ common/KeepAlive.ets    后台保活（taskKeeping / location / dataTransfer 三级降级）
 │     ├─ pages/Index.ets         全部界面
 │     └─ entryability/           入口 Ability
-│  └─ src/ohosTest/            无界面工作模块（entry_test）+ 测试运行器
-│     ├─ ets/testrunner/OpenHarmonyTestRunner.ets   worker / probe / 单测三模式
-│     └─ ets/worker/HeadlessWorker.ets             后台体：托管网关 + 心跳
 ├─ hvigor/                   构建工具配置
 ├─ pc-broker/                电脑侧 broker（Node.js）
-├─ tools/embed-worker.py     把 worker HAP 内嵌进主包 rawfile
-├─ scripts/                  build-all.sh / build-worker.sh / bgctl.sh
-├─ sign/                     自签材料（profile 模板 + 证书链）
-├─ release/                  1.2.1 发行产物（HAP + 发行说明）
+├─ release/                  1.2.2 发行产物（HAP + 发行说明）
 ├─ docs/                     零基础文档（快速开始 / 名词解释 / FAQ / 接口调用 / 更新说明）
 ├─ build.ps1                 构建脚本（-Release 出发行包）
 ├─ XS-UI-设计规格文档.md      配色、字号、间距规范
@@ -162,11 +185,18 @@ node broker.js          # 监听 127.0.0.1:18791
 
 ## 五、权限
 
-`module.json5` 只声明一条：
+1.2.2 起共四条（1.2.1 只有 `INTERNET` 一条）：
 
-| 权限 | 用途 |
-|---|---|
-| `ohos.permission.INTERNET` | HTTP 网关、socket 回环、broker 通信 |
+| 权限 | 级别 | 用途 |
+|---|---|---|
+| `ohos.permission.INTERNET` | normal | HTTP 网关、socket 回环、broker 通信 |
+| `ohos.permission.KEEP_BACKGROUND_RUNNING` | normal | 申请长时任务，后台保活的前提 |
+| `ohos.permission.APPROXIMATELY_LOCATION` | user_grant | 仅用于拿到 `location` 类型长时任务 |
+| `ohos.permission.LOCATION` | user_grant | 同上；用户拒绝时保活自动降级到 `dataTransfer` |
+
+后两条只在 `EntryAbility` 的 `backgroundModes: ["taskKeeping","location","dataTransfer"]` 下使用，
+定位精度设为 `LOW_POWER`、间隔 60 秒，**回调里只累加计数，不读取、不存储、不上传任何坐标**。
+相关代码只有 `common/KeepAlive.ets` 一个文件，可逐行审计。
 
 以下是**刻意没有**声明的：
 
@@ -195,10 +225,8 @@ node broker.js          # 监听 127.0.0.1:18791
 4. `targetSdkVersion` 未显式配置（沿用 compatible 值），构建会有一条 hvigor 提示。
 5. 接口文档以 `docs/接口调用.md` 与 `ApiServer.ets` 为准；接口页的内联说明为速查版。
 6. 仅在 MatePad 11.5 S（SLG-W50，OpenHarmony 7.0.0.111，API 26）上实测；其它机型未验证。
-7. 「后台」页依赖 `entry_test` 工作模块**必须用调试签名**才装得上；AGC 上架包会被系统以
-   「应用来源不受信任」拒装 worker，因此该功能只面向自签侧载。
-8. 后台运行的真机行为（`aa test` 拉起、心跳、停止标记）尚未在有设备的机器上回归，
-   首次使用请按 [`docs/后台运行.md`](docs/后台运行.md) 的自查清单走一遍。
+7. 后台保活在平板上走的是 `location` 类型长时任务，必须有定位授权；`taskKeeping` 在非 PC 设备上缺少 ACL 权限，属正常失败，不是 Bug。
+8. 构建工程的**全路径不能含中文**（hvigor 限制，报  0306003 Invalid project path）。放在中文目录里请先改名成纯英文路径再构建。
 
 ---
 
@@ -211,8 +239,9 @@ node broker.js          # 监听 127.0.0.1:18791
 | [`docs/常见问题.md`](docs/常见问题.md) | 装不上、连不上、401、`Permission denied`、签名报错 |
 | [`docs/接口调用.md`](docs/接口调用.md) | 要在自己的应用或脚本里调它的接口 |
 | [`docs/更新说明-相对1.2.0.md`](docs/更新说明-相对1.2.0.md) | 想知道 1.2.1 相对上一版改了什么 |
-| [`docs/后台运行.md`](docs/后台运行.md) | 要懂「界面关掉接口还在」是怎么做到的，或要改这套机制 |
+| [`docs/更新说明-相对1.2.1.md`](docs/更新说明-相对1.2.1.md) | 想知道 1.2.2 相对上一版改了什么（后台保活） |
 | [`XS-UI-设计规格文档.md`](XS-UI-设计规格文档.md) | 要改界面配色 / 字号 / 间距 |
+| [`docs/更新说明-相对1.2.1.md`](docs/更新说明-相对1.2.1.md)「一之四」 | 为什么功能页只剩终端、XS工具箱 怎么连 |
 
 ---
 

@@ -20,6 +20,17 @@ StarPivot 的全部能力都建立在设备侧 `hdcd` 的 shell 通道上，执�
 | 剪切板 | 只写不读，不申请 `READ_PASTEBOARD` |
 | 相册写入 | 走安全控件 `SaveButton` 临时授权，不申请 `WRITE_IMAGEVIDEO` |
 
+## 权限与隐私（1.2.2 起）
+
+权限清单共四条：`INTERNET`、`KEEP_BACKGROUND_RUNNING`、`APPROXIMATELY_LOCATION`、`LOCATION`。
+后三条只为「后台保活」服务，没有一处用于读取用户位置、通讯录、相册或文件。
+
+- 定位订阅的精度为 `LOW_POWER`、间隔 60 秒，**回调体内只有一句计数自增**，
+  不读取坐标对象、不落盘、不上传、不写日志；
+- 定位 API 全部出现在 `entry/src/main/ets/common/KeepAlive.ets` 一个文件里，可逐行审计；
+- 用户拒绝定位授权不影响任何其它功能，保活会自动降级到 `dataTransfer`；
+- 保活开关交给用户，默认关闭；关闭时立即 `stopBackgroundRunning` 并解除定位订阅。
+
 ## 报告问题
 
 如果你发现安全问题，请不要开公开 Issue。请通过 GitHub 仓库的

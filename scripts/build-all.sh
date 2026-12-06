@@ -56,6 +56,12 @@ hvigorw --mode module -p module=entry@ohosTest -p product=default -p isOhosTest=
 RAW_WORKER="$WORKER_OUT/entry-ohosTest-unsigned.hap"
 [[ -f "$RAW_WORKER" ]] || { echo "工作模块 HAP 缺失" >&2; exit 1; }
 
+# worker 要被逐片 base64 传到设备，体积直接等于安装耗时：先剥离调试产物。
+# sourceMaps.map 在 release 包里纯属冗余，实测占整个 worker 的 57%。
+echo "== 2b/5 剥离 worker 调试产物"
+python3 tools/strip-worker.py "$RAW_WORKER" "$RAW_WORKER.tmp"
+mv "$RAW_WORKER.tmp" "$RAW_WORKER"
+
 # profile 里的 bundle-name 必须等于包名，否则签出来的包装不上
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
 python3 - "$PROFILE_TMPL" "$TMP/profile.json" "$BUNDLE" <<'PY'

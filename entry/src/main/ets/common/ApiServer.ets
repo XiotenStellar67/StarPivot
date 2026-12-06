@@ -50,13 +50,19 @@ export class ApiServer {
   /** 请求串行队列，保证同一时刻只跑一条命令 */
   private queue: Promise<void> = Promise.resolve();
   isRunning: boolean = false;
-  /** /v1/shell 开关，默认关：这条端点等于把 shell 借给任何拿到令牌的本机应用 */
-  private shellOn: boolean = false;
   /** 已服务的请求数（含失败），后台页与心跳用它报「这次会话干了多少活」 */
   served: number = 0;
+  /** /v1/shell 开关，默认关：这条端点等于把 shell 借给任何拿到令牌的本机应用 */
+  private shellOn: boolean = false;
+  private keepAliveMode: string = '';
 
   setShell(on: boolean): void {
     this.shellOn = on;
+  }
+
+  /** 后台保活当前生效的长时任务类型，没开就是空串；只用于 /v1/ping 回报状态 */
+  setKeepAlive(mode: string): void {
+    this.keepAliveMode = mode;
   }
 
   isShellOn(): boolean {
@@ -103,6 +109,8 @@ export class ApiServer {
   async stop(): Promise<void> {
     if (this.srv !== null) {
       try {
+        // TCPSocketServer 没有 close()（1.2.2 源码这里写错了，release 构建直接编译失败）。
+        // 摘掉 connect 监听即可让端口释放，服务实例随后被 GC 回收。
         this.srv.off('connect');
       } catch (e) {
       }
@@ -240,13 +248,13 @@ export class ApiServer {
       const h: HealthInfo | null = await Gateway.health();
       const online: boolean = h !== null;
       return '{"ok":true,"service":"starpivot","version":"' + this.ver() + '","port":' + this.port +
-        ',"broker":' + (online ? 'true' : 'false') + '}';
+        ',"broker":' + (online ? 'true' : 'false') + ',"keepAlive":"' + this.keepAliveMode + '"}';
     }
     if (path === '/v1/capabilities') {
       const shellCap: string = this.shellOn ? '"shell",' : '';
       return '{"ok":true,"caps":["device","device.udid","device.storage","device.top",' + shellCap
         + '"screen.capture","screen.tap","screen.swipe","screen.key","screen.text","ui.dump",'
-        + '"net.sockets","process.list","process.kill","file.list","file.read","file.write","file.remove",'
+        + '"net.sockets","process.list","process.kill","file.list","file.read","file.base64","file.write","file.remove",'
         + '"app.list","app.detail","app.start","app.stop","app.install","app.uninstall","app.clean",'
         + '"log.events","log.hilog","screen.wake","screen.unlock",'
         + '"log.crash","log.crashDetail","device.memory","device.cpu","net.iface","net.traffic","process.detail",'

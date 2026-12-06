@@ -16,7 +16,59 @@ import { RECEIPT_FILE, WORKER_MODULE, WORKER_RAW_HAP, WORKER_RAW_JSON, writeText
  * 全程校验，不信任 rawfile：
  *   包名 / 模块名 / versionCode / sha256 / 体积 五项都过才传输；
  *   传完在设备侧再算一次 sha256，对不上直接放弃 —— 不装来历不明的 HAP。
+ *
+ * ────────────────────────────────────────────────────────────────────────
+ * 性能说明（本次修订）
+ * ────────────────────────────────────────────────────────────────────────
+ * 旧实现的病根是「命令条数 + 串行往返」：
+ *   chunk = 3000 → base64 共 2,268,766 字符 → 757 条传输命令；
+ *   加上清理 / 解码 / sha256 / bm install / 确认 / 清尾，一次冷装约 761 条命令。
+ *   LocalHdc.exec 全程串行（LocalHdc.acquireLock），单条往返 100–200 ms，
+ *   于是 761 条 = 75–150 s 起步，实测常超 2 分钟；而进度每 8 片才推一次，
+ *   又按「片数」而不是按「字节/时间」算，数字长时间钉在 10%–66% 之间不动。
+ *
+ * 现在的做法：
+ *   1) 分片 3000 → 8000（TRANSFER_CHUNK），传输命令 757 → 284 条，
+ *      命令总数 761 → 288 条（−62%）。
+ *   2) 每条命令尾部带哨兵（`; echo @@SPCHUNK@@` + Gateway.exec 的 endMark 参数）：
+ *      LocalHdc.rawExec 一旦在输出里看到哨兵就立刻返回（LocalHdc.ets:1097 用
+ *      150 ms 轮询、1120-1127 命中即 break），不再靠「700 ms 空闲窗口」猜命令
+ *      结束，也不会在 stdout 为空时白等到 timeout。这是省时间的大头。
+ *   3) 「清理临时目录 + 建空文件」并进第 0 条传输命令，少 1 条往返。
+ *   4) 「base64 -d 解码」和「sha256sum 校验」合成 1 条命令，少 1 条往返；
+ *      校验强度不变 —— 仍在设备侧对解码后的文件算 sha256，再和清单逐字符比。
+ *   5) 进度改成时间驱动（≥120 ms）或片数驱动（≥8 片）先到者推，并按真实
+ *      已传字节 + 速率 + 剩余秒数说话，percent 单调不减。
+ *
+ *   预估冷装：284 × ~100 ms ≈ 28 s 传输 + 解码/校验 ~2 s + bm install 3–8 s
+ *   + 确认与清尾 ~0.4 s ≈ 35–45 s（原 120–180 s，约 3–4 倍）。
+ *
+ * 为什么分片取 8000（上限取舍）：
+ *   - 帧头里 payload 长度只占 2 字节（LocalHdc.ets:297-298，上限 65,535），
+ *     8000 个 ASCII base64 字符（≈8 KB）离帧上限还有一个数量级。
+ *   - 真正先撞到的是设备侧 hdcd 的 shell 行缓冲（原作者注释就写在这），
+ *     它的确切长度没有公开文档，8000 取「明显更大、但仍留一个量级余量」。
+ *   - 万一行缓冲真截断，设备侧 sha256 必然对不上 → 直接抛错中止，
+ *     不会静默装半个包；错误信息里会提示把 TRANSFER_CHUNK 调小。
+ *   - 想更快就把 TRANSFER_CHUNK 提到 12000（190 条）甚至 16000（142 条），
+ *     但每档都必须先在某台真机上跑通一次完整安装（sha256 过）再改，别盲调。
+ * ────────────────────────────────────────────────────────────────────────
  */
+
+/** 单条传输命令携带的 base64 字符数（取值理由见文件头「性能说明」） */
+const TRANSFER_CHUNK: number = 8000;
+/** 进度最短推送间隔：太快会把 UI 刷爆，太慢用户以为卡死 */
+const PROGRESS_MIN_GAP_MS: number = 120;
+/** 即使耗时很短，也每 N 片强行推一次，保证任何设备上都不会长时间静止 */
+const PROGRESS_MAX_CHUNKS: number = 8;
+/** 传输段占用 10%–66%，留给后面的解码/安装/确认 */
+const PCT_TRANSFER_FROM: number = 10;
+const PCT_TRANSFER_TO: number = 66;
+
+/** 各阶段命令的结束哨兵：shell 侧最后 echo 一次，rawExec 见到就返回 */
+const MARK_CHUNK: string = '@@SPCHUNK@@';
+const MARK_SUM: string = '@@SPSUM@@';
+const MARK_INSTALL: string = '@@SPINSTALL@@';
 
 export class WorkerManifest {
   bundleName: string = '';
@@ -133,58 +185,104 @@ export class WorkerInstaller {
    * @returns true = 这次真的传输并安装过；false = 命中回执，直接跳过
    */
   async ensure(onProgress: (p: InstallProgress) => void): Promise<boolean> {
-    const m: WorkerManifest = await this.manifest();
-    onProgress(pick('check', 4, '校验清单与已装模块'));
+    // percent 单调兜底：任何阶段的估算抖动都不许让界面进度条往回缩
+    let lastPct: number = 0;
+    const emit = (p: InstallProgress): void => {
+      if (p.percent < lastPct) {
+        p.percent = lastPct;
+      } else {
+        lastPct = p.percent;
+      }
+      onProgress(p);
+    };
 
+    const m: WorkerManifest = await this.manifest();
+    emit(pick('check', 4, '校验清单与已装模块'));
+
+    // 快速路径：回执哈希一致 且 模块确实注册在案 → 什么都不用做。
+    // 注意 && 是短路的：回执不符时这次 isInstalled 根本不会发命令，
+    // 所以「安装路径上」本来就只有安装后那一次 isInstalled，没有多余往返可省。
     if (this.installedHash() === m.sha256 && await this.isInstalled(m.versionCode)) {
-      onProgress(pick('done', 100, '工作模块已是当前版本，跳过传输'));
+      emit(pick('done', 100, '工作模块已是当前版本，跳过传输'));
       return false;
     }
 
+    emit(pick('stage', 6, '读取内嵌模块'));
     const hap: Uint8Array = await this.ctx.resourceManager.getRawFileContent(WORKER_RAW_HAP);
     if (hap.byteLength !== m.size) {
       throw new Error('rawfile 体积与清单不符：' + hap.byteLength + ' / ' + m.size);
     }
-    onProgress(pick('stage', 8, '准备传输 ' + hap.byteLength + ' 字节'));
+    const sizeTotal: number = hap.byteLength;
+    emit(pick('stage', 8, '编码 ' + humanBytes(sizeTotal) + ' 待传输'));
 
     const target: string = '/data/local/tmp/starpivot-worker-' + m.sha256.substring(0, 12);
     const b64: string = new util.Base64Helper().encodeToStringSync(hap);
     const tmp: string = target + '.b64';
+    const total: number = Math.ceil(b64.length / TRANSFER_CHUNK);
 
-    onProgress(pick('stage', 10, '清理临时目录'));
-    await this.sh('umask 077; rm -rf ' + target + ' ' + tmp + '; : > ' + tmp, 20000);
-
-    // 分片写入：单条命令别太长，否则 hdcd 的 shell 行缓冲会截断
-    const chunk: number = 3000;
-    const total: number = Math.ceil(b64.length / chunk);
+    // 传输：每片一条命令，尾部带哨兵，rawExec 见到哨兵立刻返回。
+    // 第 0 条顺手把「清理旧临时文件 + 建空文件」做掉，省一条独立往返；
+    // umask 077 只作用于本 shell，0600 的权限对后续追加写一直有效。
+    const t0: number = Date.now();
+    let lastEmitAt: number = 0;
+    let lastEmitIdx: number = -PROGRESS_MAX_CHUNKS;
     for (let i = 0; i < total; i++) {
-      const piece: string = b64.substring(i * chunk, Math.min((i + 1) * chunk, b64.length));
-      const r: ExecResult = await Gateway.exec("printf '%s' '" + piece + "' >> " + tmp, 20000);
+      const piece: string = b64.substring(i * TRANSFER_CHUNK, Math.min((i + 1) * TRANSFER_CHUNK, b64.length));
+      let cmd: string = '';
+      if (i === 0) {
+        cmd = 'umask 077; rm -rf ' + target + ' ' + tmp + "; printf '%s' '" + piece + "' > " + tmp;
+      } else {
+        cmd = "printf '%s' '" + piece + "' >> " + tmp;
+      }
+      const r: ExecResult = await Gateway.exec(cmd + '; echo ' + MARK_CHUNK, 20000, MARK_CHUNK);
       if (r.code !== 0) {
         throw new Error('传输中断：' + r.err);
       }
-      if (i % 8 === 0 || i === total - 1) {
-        onProgress(pick('transfer', 10 + Math.round(56 * (i + 1) / total),
-          '传输中 ' + (i + 1) + '/' + total));
+
+      const doneBytes: number = Math.min(sizeTotal, Math.round(Math.min((i + 1) * TRANSFER_CHUNK, b64.length) * 3 / 4));
+      const now: number = Date.now();
+      const byTime: boolean = now - lastEmitAt >= PROGRESS_MIN_GAP_MS;
+      const byChunk: boolean = i - lastEmitIdx >= PROGRESS_MAX_CHUNKS;
+      if (byTime || byChunk || i === total - 1) {
+        const elapsed: number = Math.max(1, now - t0);
+        const rate: number = Math.round(doneBytes * 1000 / elapsed);
+        const pct: number = sizeTotal > 0
+          ? PCT_TRANSFER_FROM + Math.round((PCT_TRANSFER_TO - PCT_TRANSFER_FROM) * doneBytes / sizeTotal)
+          : PCT_TRANSFER_TO;
+        let tail: string = '';
+        if (rate > 0 && doneBytes < sizeTotal) {
+          tail = ' · 剩余约 ' + Math.max(1, Math.round((sizeTotal - doneBytes) / rate)) + ' 秒';
+        }
+        emit(pick('transfer', pct, '已传 ' + humanBytes(doneBytes) + ' / ' + humanBytes(sizeTotal) +
+          ' · ' + humanBytes(rate) + '/s' + tail));
+        lastEmitAt = now;
+        lastEmitIdx = i;
       }
     }
 
-    onProgress(pick('decode', 70, '解码并校验 sha256'));
+    // 解码 + 设备侧 sha256 合成一条命令（省一条往返）。
+    // 安全性不变：哈希仍由设备对被解码出来的那份文件现算，仍与清单逐字符比对。
+    // 若 base64 被截断，解码产物就是残的，sha256 必然对不上；即便 base64 -d 直接报错，
+    // 也拿不到可用的哈希 → 一样落到下面的中止分支。删除独立的那条 sha256sum 只少了
+    // 一次往返，没有少任何一项比较。
+    emit(pick('decode', 70, '解码并校验 sha256'));
     const dec: ExecResult = await Gateway.exec(
-      'base64 -d ' + tmp + ' > ' + target + ' && rm -f ' + tmp, 30000);
-    if (dec.code !== 0) {
-      throw new Error('解码失败：' + dec.err);
+      'base64 -d ' + tmp + ' > ' + target + '; rm -f ' + tmp + '; sha256sum ' + target + '; echo ' + MARK_SUM,
+      30000, MARK_SUM);
+    // 从输出里抓 64 位十六进制哈希本身，而不是取第一个空白词：这样即使
+    // 某条通道把命令回显或哨兵混进 stdout，也不会把比对对象搞错。
+    const hashFound: RegExpMatchArray | null = dec.out.match(/[a-f0-9]{64}/);
+    const got: string = hashFound === null ? '' : hashFound[0];
+    if (dec.code !== 0 || got !== m.sha256) {
+      await this.sh('rm -f ' + target + ' ' + tmp, 20000);
+      const seen: string = got.length > 0 ? got : '解码失败或哈希为空';
+      throw new Error('设备侧 sha256 不符，已中止安装：' + seen +
+        '（若反复出现，多为单条命令超过 shell 行缓冲被截断，请把 TRANSFER_CHUNK 调小）');
     }
 
-    const sum: ExecResult = await Gateway.exec('sha256sum ' + target, 20000);
-    const got: string = sum.out.trim().split(/\s+/)[0];
-    if (got !== m.sha256) {
-      await this.sh('rm -f ' + target, 20000);
-      throw new Error('设备侧 sha256 不符，已中止安装：' + got);
-    }
-
-    onProgress(pick('install', 82, 'bm install'));
-    const ins: ExecResult = await Gateway.exec('bm install -p ' + target, 60000);
+    emit(pick('install', 82, '安装模块包（bm install）'));
+    const ins: ExecResult = await Gateway.exec('bm install -p ' + target + '; echo ' + MARK_INSTALL,
+      60000, MARK_INSTALL);
     const insOut: string = ins.out;
     // bm 失败时退出码不一定非零，只能看输出关键字
     if (/\bfail|error|denied|not\s+allow|9568/i.test(insOut)) {
@@ -192,19 +290,22 @@ export class WorkerInstaller {
       throw new Error('工作模块安装被拒：' + insOut.trim().slice(-300));
     }
 
-    onProgress(pick('verify', 94, '确认模块已注册'));
+    // 安装后必须再确认一次：bm install 的退出码不可信，只有 bm dump 查到
+    // entry_test 且 versionCode 对得上，才算真的装上了。这一步不省。
+    emit(pick('verify', 94, '确认模块已注册'));
     if (!await this.isInstalled(m.versionCode)) {
       await this.sh('rm -f ' + target, 20000);
       throw new Error('安装命令已执行，但没查到 ' + WORKER_MODULE + '；请确认调试签名与设备授权');
     }
 
-    // 临时文件即用即删
+    // 临时文件即用即删。这一步没有折进上一条 bm dump：isInstalled 的返回语义就是
+    // 「装没装」，把 rm 混进去会污染它的输出解析，省下的 100 ms 不值得。
     await this.sh('rm -f ' + target, 20000);
     try {
       writeTextAtomic(this.receiptPath(), m.sha256);
     } catch (e) {
     }
-    onProgress(pick('done', 100, '工作模块安装完成'));
+    emit(pick('done', 100, '工作模块安装完成'));
     return true;
   }
 
@@ -222,4 +323,15 @@ function pick(stage: string, percent: number, detail: string): InstallProgress {
   p.percent = percent;
   p.detail = detail;
   return p;
+}
+
+/** 人类可读字节数：512 KB / 1.62 MB 这种，别在进度条上甩裸字节 */
+function humanBytes(n: number): string {
+  if (n >= 1048576) {
+    return (n / 1048576).toFixed(2) + ' MB';
+  }
+  if (n >= 1024) {
+    return Math.round(n / 1024) + ' KB';
+  }
+  return n + ' B';
 }

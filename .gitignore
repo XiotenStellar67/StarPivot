@@ -1,15 +1,23 @@
-# 构建产物
-.hvigor/
+# HarmonyOS / DevEco 构建产物
 entry/build/
 build/
-*.hap.tmp
-
-# 依赖
+.hvigor/
 oh_modules/
-node_modules/
-
-# 本地环境
+.preview/
 .idea/
-.DS_Store
-*.log
+dist/
+
+# 本机配置与签名材料（切勿提交）
 local.properties
+signing/
+*.p12
+*.p7b
+*.cer
+*.hap
+*.hsp
+
+# 日志与临时文件
+*.log
+build.log
+Thumbs.db
+.DS_Store

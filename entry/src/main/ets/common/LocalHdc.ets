@@ -29,6 +29,7 @@ const PREFS = 'starpivot';
 const K_KEY = 'hdcKeyDer';
 const K_PUB = 'hdcPubDer';
 const K_PORT = 'hdcPort';
+const K_MANUAL = 'hdcManualPort';
 
 interface PbField {
   f: number;
@@ -479,6 +480,8 @@ export class LocalHdc {
   private static lock: Promise<void> = Promise.resolve();
   static lastError: string = '';
   static phase: string = '';
+  /** 用户手填的 hdcd 端口；0 = 自动探测 */
+  static manualPort: number = 0;
   /** 已确认不是 hdcd 的端口，本轮连接内跳过 */
   private static skipPorts: number[] = [];
   /** 单飞：同一时刻只允许一次握手，避免两条请求同时建连把 rx 冲掉 */
@@ -495,6 +498,7 @@ export class LocalHdc {
     }
     try {
       const store: preferences.Preferences = await LocalHdc.getPrefs(ctx);
+      LocalHdc.manualPort = store.getSync(K_MANUAL, 0) as number;
       const saved: string = store.getSync(K_KEY, '') as string;
       const savedPub: string = store.getSync(K_PUB, '') as string;
       if (saved.length > 100 && savedPub.length > 100) {
@@ -639,6 +643,9 @@ export class LocalHdc {
   /** 找 hdcd 端口：已知端口 -> 缓存端口 -> /proc -> 扫临时端口段；每条命中都先 hello 验证 */
   static async discover(ctx: common.Context, fast: boolean): Promise<socket.TCPSocket | null> {
     const cand: number[] = [];
+    if (LocalHdc.manualPort > 0) {
+      cand.push(LocalHdc.manualPort);
+    }
     for (let i = 0; i < KNOWN_PORTS.length; i++) {
       cand.push(KNOWN_PORTS[i]);
     }
@@ -1011,6 +1018,52 @@ export class LocalHdc {
     return false;
   }
 
+  /** 强制丢掉当前会话，下一次 connect 一定重新建连 + 握手（重连按钮用） */
+  static async reconnect(ctx: common.Context, fast: boolean): Promise<boolean> {
+    LocalHdc.close();
+    LocalHdc.skipPorts = [];
+    LocalHdc.lastError = '';
+    LocalHdc.phase = '重新连接';
+    return await LocalHdc.connectLocked(ctx, fast);
+  }
+
+  /**
+   * 轮换本机 hdc 密钥：hdcd 会把这台“主机”当成新设备，重新弹「是否信任此设备」，
+   * 用户点「始终允许」即拿到长期（无限期）调试授权。
+   */
+  static async resetKey(ctx: common.Context): Promise<void> {
+    LocalHdc.close();
+    LocalHdc.skipPorts = [];
+    LocalHdc.key = null;
+    LocalHdc.lastError = '';
+    try {
+      const store: preferences.Preferences = await LocalHdc.getPrefs(ctx);
+      await store.delete(K_KEY);
+      await store.delete(K_PUB);
+      await store.flush();
+      lu('已清除本机 hdc 密钥，下次握手会重新申请授权');
+    } catch (e) {
+      lu('清除密钥失败: ' + (e as BusinessError).message);
+    }
+  }
+
+  /** 手动指定 hdcd 端口；0 = 自动。返回是否发生变化 */
+  static async setManualPort(ctx: common.Context, p: number): Promise<boolean> {
+    const v: number = p > 0 && p < 65536 ? p : 0;
+    const changed: boolean = v !== LocalHdc.manualPort;
+    LocalHdc.manualPort = v;
+    try {
+      const store: preferences.Preferences = await LocalHdc.getPrefs(ctx);
+      await store.put(K_MANUAL, v);
+      await store.flush();
+    } catch (e) {
+    }
+    if (changed) {
+      LocalHdc.close();
+      LocalHdc.skipPorts = [];
+    }
+    return changed;
+  }
   static isAlive(): boolean {
     return LocalHdc.alive && LocalHdc.tcp !== null;
   }
