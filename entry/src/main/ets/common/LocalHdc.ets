@@ -571,7 +571,18 @@ export class LocalHdc {
     return ports;
   }
 
-  /** 建一个到 127.0.0.1:port 的 TCP socket；失败返回 null（任何异常都不外抛） */
+  /**
+   * 建一个到 127.0.0.1:port 的 TCP socket；失败返回 null（任何异常都不外抛）。
+   *
+   * 为什么不能只依赖 `connect({timeout})`：
+   * 部分 HarmonyOS 版本上，这个 timeout 对 loopback 目标并不生效 —— 对端既不
+   * 回 RST 也不回 SYN-ACK 时，connect 的 Promise 会一直挂着。扫描器是 200 路
+   * 并发 + Promise.all，只要有一个挂住，整轮永远不会结算，界面就表现为
+   * 「扫端口卡死、进度停在某一段不动」。
+   *
+   * 所以这里自己做一次竞速：不管底层 connect 什么状态，到点就放弃并尽力关掉
+   * socket。宁可把一个真端口当失败，也不能让整个扫描停摆。
+   */
   private static async makeSocket(port: number, timeout: number): Promise<socket.TCPSocket | null> {
     let tcp: socket.TCPSocket | null = null;
     try {
@@ -581,12 +592,27 @@ export class LocalHdc {
       return null;
     }
     const sock: socket.TCPSocket = tcp;
+    const connectTask: Promise<boolean> = sock.connect({
+      address: { address: '127.0.0.1', port: port, family: 1 },
+      timeout: timeout
+    }).then(() => {
+      return true;
+    }).catch(() => {
+      return false;
+    });
+    const timeoutTask: Promise<boolean> = new Promise<boolean>((resolve: (v: boolean) => void) => {
+      setTimeout(() => {
+        resolve(false);
+      }, timeout);
+    });
+    let ok: boolean = false;
     try {
-      await sock.connect({
-        address: { address: '127.0.0.1', port: port, family: 1 },
-        timeout: timeout
-      });
+      ok = await Promise.race<boolean>([connectTask, timeoutTask]);
     } catch (e) {
+      ok = false;
+    }
+    if (!ok) {
+      // 底层 connect 可能还在后台跑，close 尽力而为；关不掉也不会污染后续扫描
       try {
         sock.close();
       } catch (e2) {
@@ -675,47 +701,69 @@ export class LocalHdc {
       LocalHdc.phase = '候选端口均不可用';
       return null;
     }
-    // 扫 Linux 临时端口段（hdcd 由 bind(0) 分配，一般落在这里）
-    const LO: number = 32768;
-    const HI: number = 61000;
-    const STEP: number = 64;
-    for (let base = LO; base < HI; base += STEP) {
-      LocalHdc.phase = '扫描端口 ' + String(base) + '-' + String(Math.min(base + STEP, HI));
-      const tasks: Promise<socket.TCPSocket | null>[] = [];
-      for (let k = 0; k < STEP; k++) {
-        const p: number = base + k;
-        if (p >= HI) {
-          break;
+    // 扫端口。hdcd 是 bind(0) 拿端口的，落在内核临时端口段，
+    // 但 ip_local_port_range 是可以被改的（也见过从 1024 起、或到 65535 的机器），
+    // 所以分三段扫：默认临时段优先，其次高端，最后低端兜底。
+    //
+    // 所有段受同一个 deadline 约束：到点就停，宁可报「没扫到，请手填端口」，
+    // 也不让用户对着不动的进度条干等。单连接的挂起问题由 makeSocket 的竞速兜住，
+    // 所以这里可以放心用高并发（192 路）。
+    const DEADLINE_MS: number = 25000;
+    const STEP: number = 192;
+    const SOCK_TIMEOUT: number = 200;
+    const t0: number = Date.now();
+    const ranges: number[][] = [
+      [32768, 61000],
+      [61000, 65536],
+      [1024, 32768]
+    ];
+    for (let ri = 0; ri < ranges.length; ri++) {
+      const LO: number = ranges[ri][0];
+      const HI: number = ranges[ri][1];
+      for (let base = LO; base < HI; base += STEP) {
+        if (Date.now() - t0 > DEADLINE_MS) {
+          LocalHdc.phase = '扫描超时 ' + String(Math.round(DEADLINE_MS / 1000)) +
+            ' 秒未找到，可在概览页手动填端口';
+          return null;
         }
-        tasks.push(LocalHdc.makeSocket(p, 260));
-      }
-      const hits: socket.TCPSocket[] = [];
-      const hitPorts: number[] = [];
-      try {
-        const all: (socket.TCPSocket | null)[] = await Promise.all(tasks);
-        for (let i = 0; i < all.length; i++) {
-          const candP: number = base + i;
-          if (all[i] === null) {
-            continue;
+        LocalHdc.phase = '扫描 ' + String(base) + '-' + String(Math.min(base + STEP, HI)) +
+          ' · ' + String(Math.round((Date.now() - t0) / 1000)) + 's';
+        const tasks: Promise<socket.TCPSocket | null>[] = [];
+        for (let k = 0; k < STEP; k++) {
+          const p: number = base + k;
+          if (p >= HI) {
+            break;
           }
-          if (LocalHdc.skipPorts.indexOf(candP) >= 0) {
-            try {
-              (all[i] as socket.TCPSocket).close();
-            } catch (e) {
+          tasks.push(LocalHdc.makeSocket(p, SOCK_TIMEOUT));
+        }
+        const hits: socket.TCPSocket[] = [];
+        const hitPorts: number[] = [];
+        try {
+          const all: (socket.TCPSocket | null)[] = await Promise.all(tasks);
+          for (let i = 0; i < all.length; i++) {
+            const candP: number = base + i;
+            if (all[i] === null) {
+              continue;
             }
-            continue;
+            if (LocalHdc.skipPorts.indexOf(candP) >= 0) {
+              try {
+                (all[i] as socket.TCPSocket).close();
+              } catch (e) {
+              }
+              continue;
+            }
+            hits.push(all[i] as socket.TCPSocket);
+            hitPorts.push(candP);
           }
-          hits.push(all[i] as socket.TCPSocket);
-          hitPorts.push(candP);
+        } catch (e) {
         }
-      } catch (e) {
-      }
-      // 本段内逐个验证：假命中的端口会在这里被剔掉，继续下一段
-      for (let j = 0; j < hits.length; j++) {
-        const ok: boolean = await LocalHdc.adoptAndProbe(hits[j], hitPorts[j]);
-        if (ok) {
-          await LocalHdc.savePort(ctx, hitPorts[j]);
-          return LocalHdc.tcp;
+        // 本段内逐个验证：本机其它服务也会接受 connect，只有 hello 通过才是 hdcd
+        for (let j = 0; j < hits.length; j++) {
+          const ok: boolean = await LocalHdc.adoptAndProbe(hits[j], hitPorts[j]);
+          if (ok) {
+            await LocalHdc.savePort(ctx, hitPorts[j]);
+            return LocalHdc.tcp;
+          }
         }
       }
     }

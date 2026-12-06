@@ -222,7 +222,12 @@ export class WorkerInstaller {
 
     // 传输：每片一条命令，尾部带哨兵，rawExec 见到哨兵立刻返回。
     // 第 0 条顺手把「清理旧临时文件 + 建空文件」做掉，省一条独立往返；
-    // umask 077 只作用于本 shell，0600 的权限对后续追加写一直有效。
+    // 权限说明（踩过坑）：这里**不能**用 umask 077。
+    // 同一 shell 里 `base64 -d > target` 建出来的 .hap 会继承 mask 变成 0600、属主 uid 2000，
+    // 而 bm install 是让 bms（system，uid 1000）去 access(F_OK) 这个路径的 —— 1000 既不是
+    // owner 也不是 group，读不到 → 直接报 ERR_APPEXECFWK_INSTALL_FILE_PATH_INVALID
+    // （9568269 / "install file path invalid"），看起来像路径错，其实是权限。
+    // 临时 .b64 用 022 也够（它只在本 shell 内被读），最终 .hap 下面还会显式 chmod 644。
     const t0: number = Date.now();
     let lastEmitAt: number = 0;
     let lastEmitIdx: number = -PROGRESS_MAX_CHUNKS;
@@ -230,7 +235,7 @@ export class WorkerInstaller {
       const piece: string = b64.substring(i * TRANSFER_CHUNK, Math.min((i + 1) * TRANSFER_CHUNK, b64.length));
       let cmd: string = '';
       if (i === 0) {
-        cmd = 'umask 077; rm -rf ' + target + ' ' + tmp + "; printf '%s' '" + piece + "' > " + tmp;
+        cmd = 'umask 022; rm -rf ' + target + ' ' + tmp + "; printf '%s' '" + piece + "' > " + tmp;
       } else {
         cmd = "printf '%s' '" + piece + "' >> " + tmp;
       }
@@ -267,7 +272,8 @@ export class WorkerInstaller {
     // 一次往返，没有少任何一项比较。
     emit(pick('decode', 70, '解码并校验 sha256'));
     const dec: ExecResult = await Gateway.exec(
-      'base64 -d ' + tmp + ' > ' + target + '; rm -f ' + tmp + '; sha256sum ' + target + '; echo ' + MARK_SUM,
+      'base64 -d ' + tmp + ' > ' + target + '; chmod 644 ' + target + '; rm -f ' + tmp +
+      '; sha256sum ' + target + '; echo ' + MARK_SUM,
       30000, MARK_SUM);
     // 从输出里抓 64 位十六进制哈希本身，而不是取第一个空白词：这样即使
     // 某条通道把命令回显或哨兵混进 stdout，也不会把比对对象搞错。
@@ -281,13 +287,33 @@ export class WorkerInstaller {
     }
 
     emit(pick('install', 82, '安装模块包（bm install）'));
-    const ins: ExecResult = await Gateway.exec('bm install -p ' + target + '; echo ' + MARK_INSTALL,
+    // 先把目标文件的权限/属主一起打出来：这条命令的输出是 install 失败时
+    // 唯一能判断「到底是路径错还是权限错」的证据，成功时那两行无害可忽略。
+    const ins: ExecResult = await Gateway.exec(
+      'ls -ln ' + target + ' 2>&1; bm install -p ' + target + '; echo ' + MARK_INSTALL,
       60000, MARK_INSTALL);
-    const insOut: string = ins.out;
+    let insOut: string = ins.out;
     // bm 失败时退出码不一定非零，只能看输出关键字
     if (/\bfail|error|denied|not\s+allow|9568/i.test(insOut)) {
-      await this.sh('rm -f ' + target, 20000);
-      throw new Error('工作模块安装被拒：' + insOut.trim().slice(-300));
+      // 9 5 6 8 2 6 9 = ERR_APPEXECFWK_INSTALL_FILE_PATH_INVALID。
+      // 若真撞上它，先按「读不到文件」再补一次：显式 chmod 后换 userId 重试。
+      const pathInvalid: boolean = /9568269|file path invalid/i.test(insOut);
+      if (pathInvalid) {
+        emit(pick('install', 86, '首次被拒，按可读权限重试'));
+        const retry: ExecResult = await Gateway.exec(
+          'chmod 644 ' + target + '; bm install -p ' + target + ' -u 100; echo ' + MARK_INSTALL,
+          60000, MARK_INSTALL);
+        if (!/\bfail|error|denied|not\s+allow|9568/i.test(retry.out)) {
+          insOut = retry.out;
+          // 落空则继续走下面的失败分支，把两次输出一起报给用户
+        } else {
+          insOut = insOut + ' | 重试：' + retry.out;
+        }
+      }
+      if (/\bfail|error|denied|not\s+allow|9568/i.test(insOut)) {
+        await this.sh('rm -f ' + target, 20000);
+        throw new Error('工作模块安装被拒：' + insOut.trim().slice(-400));
+      }
     }
 
     // 安装后必须再确认一次：bm install 的退出码不可信，只有 bm dump 查到
