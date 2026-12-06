@@ -10,6 +10,31 @@ HAP 就是 zip，这里按条目重写、保留其它条目的压缩方式与时
 """
 import zipfile, os, sys
 
+def fix_pack_info(raw, module_name):
+    """把 pack.info 收敛成只描述本模块。
+
+    hvigor 构建 ohosTest 模块时，pack.info 的 summary.modules 会同时写上
+    主模块 entry 和测试模块 entry_test（因为 ohosTest 依赖 main），
+    packages 却只列 entry-ohosTest。整包安装时这份 pack.info 是对的，
+    但要**单独安装这一个 feature HAP** 时，bms 会拿它跟包内实际内容核对 ——
+    声明两个模块却只给一个，就会判包不完整。
+    """
+    import json
+    d = json.loads(raw.decode('utf-8'))
+    mods = d.get('summary', {}).get('modules', [])
+    keep = [m for m in mods if m.get('distro', {}).get('moduleName') == module_name]
+    if not keep:
+        return raw, 0
+    dropped = len(mods) - len(keep)
+    d['summary']['modules'] = keep
+    # packages 只保留 feature 类型的那条
+    pkgs = d.get('packages', [])
+    keep_pkgs = [x for x in pkgs if x.get('moduleType') == 'feature']
+    if keep_pkgs:
+        d['packages'] = keep_pkgs
+    return json.dumps(d, ensure_ascii=False).encode('utf-8'), dropped
+
+
 def strip(src, dst, drop=('ets/sourceMaps.map',)):
     with zipfile.ZipFile(src) as zin:
         names = set(zin.namelist())
@@ -17,17 +42,28 @@ def strip(src, dst, drop=('ets/sourceMaps.map',)):
         if missing:
             print(f"  跳过：{', '.join(missing)} 不在包内（已无此文件）")
             drop = tuple(d for d in drop if d in names)
+        mod_name = None
+        try:
+            import json as _j
+            mod_name = _j.loads(zin.read('module.json').decode('utf-8'))['module']['name']
+        except Exception:
+            pass
         with zipfile.ZipFile(dst, 'w', zipfile.ZIP_DEFLATED) as zout:
             for it in zin.infolist():
                 if it.filename in drop:
                     print(f"  删除 {it.filename}（-{it.file_size:,} B）")
                     continue
+                data = zin.read(it.filename)
+                if it.filename == 'pack.info' and mod_name:
+                    data, dropped = fix_pack_info(data, mod_name)
+                    if dropped:
+                        print(f"  pack.info 收敛为只描述 {mod_name}（去掉 {dropped} 个其它模块）")
                 zi = zipfile.ZipInfo(it.filename, date_time=it.date_time)
                 zi.compress_type = it.compress_type
                 zi.external_attr = it.external_attr
                 zi.internal_attr = it.internal_attr
                 zi.create_system = it.create_system
-                zout.writestr(zi, zin.read(it.filename))
+                zout.writestr(zi, data)
     # 自校验：包结构完整 + module.json 可解析
     with zipfile.ZipFile(dst) as z:
         bad = z.testzip()

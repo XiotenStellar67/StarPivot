@@ -1,5 +1,45 @@
 > 面向使用者的完整对比（含行为变化与升级注意）见各版本的 `docs/更新说明-相对X.md`。
 
+## 1.2.6 — 2026-12-06
+
+### 9568269 → 9568257：后缀修好了，卡到签名校验
+
+补上 `.hap` 后错误码前进了一步：
+
+```
+code: 9568257
+error: fail to verify pkcs7 file.
+```
+
+`9568257` = `0x920001` = `ERR_APPEXECFWK_INSTALL_FAILED_BUNDLE_SIGNATURE_VERIFICATION_FAILURE`。
+
+根因：hvigor 构建 ohosTest 模块时，`pack.info` 的 `summary.modules` 会同时写上
+主模块 `entry` 和测试模块 `entry_test`（ohosTest 依赖 main），但 `packages` 只列
+`entry-ohosTest`。整包安装时这份 pack.info 是对的；**单独安装这一个 feature HAP
+时，bms 会拿它跟包内实际内容核对 —— 声明两个模块却只给一个，判包不完整**。
+
+`tools/strip-worker.py` 现在会把 pack.info 收敛成只描述 `entry_test`：
+
+```
+modules: ['entry_test']
+packages: [('entry-ohosTest', 'feature')]
+```
+
+### 新增：worker 单独签发包（hdc 直装通道）
+
+Release 里多一个 `worker-1.2.6.hap`（与主包内嵌那份逐字节相同）。有电脑时：
+
+```bash
+hdc install worker-1.2.6.hap
+```
+
+之后应用内不再需要「安装工作模块」——`doBgInstall()` 会先查 `isInstalled()`，
+发现已是当前版本就直接跳过传输安装，点「激活后台」秒开（不再有 20 秒过程）。
+
+这条通道能绕开「应用内以 uid 2000 调 bm install」。`hdc install` 走 hdcd 特权
+通道，`bm install` 走 bms 完整校验 —— 若 hdc 能装而应用内不能，说明卡的正是
+签名信任那一环，属架构限制而非包缺陷。
+
 ## 1.2.5 — 2026-12-06
 
 ### 修复：9568269 的真根因是文件名缺 `.hap` 后缀
