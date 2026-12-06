@@ -7,6 +7,7 @@ import { util } from '@kit.ArkTS';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { ApiServer } from '../common/ApiServer';
+import { ApiConfig, API_CONFIG_FILE, writeTextAtomic } from '../common/BackgroundSpec';
 import { ExecResult, ProcessItem } from '../common/Broker';
 import { Gateway } from '../common/Gateway';
 import { LocalHdc } from '../common/LocalHdc';
@@ -1379,9 +1380,18 @@ private async doBgInstall(): Promise<void> {
       store.putSync('apiOn', on);
       store.putSync('apiPort', this.num(this.apiPort, 18790));
       store.putSync('apiShell', this.shellOn);
-      // flush() 是异步落盘：不 await 的话，后台模块可能在本进程被 force-stop
-      // 之前读不到最新配置，于是「接口开关明明开着，worker 却说没开」。
       await store.flush();
+
+      // ── 同时写一份到 base 级 files 目录 ──────────────────────────────
+      // preferences 是按模块隔离的（haps/entry/preferences），worker 在
+      // entry_test 模块里读不到它。files 是 base 级共享，worker 能读。
+      const cfg: ApiConfig = new ApiConfig();
+      cfg.apiOn = on;
+      cfg.apiPort = this.num(this.apiPort, 18790);
+      cfg.token = this.token;
+      cfg.apiShell = this.shellOn;
+      cfg.updatedAt = Date.now();
+      writeTextAtomic(ctx.filesDir + '/' + API_CONFIG_FILE, JSON.stringify(cfg));
     } catch (e) {
     }
   }

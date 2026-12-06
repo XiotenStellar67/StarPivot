@@ -25,6 +25,19 @@ import {
 /** 工作模块的日志落点（uid 2000 可写，主模块只读） */
 const WORKER_LOG: string = '/data/local/tmp/starpivot-worker.log';
 
+/**
+ * aa test 的等待上限（秒）。
+ *
+ * 这个值曾经是 3 —— 而 worker 的 run() 是长期驻留的（seconds=0 表示不限时），
+ * 3 秒后 aa test 判定 "user test is not completed within the specified time"，
+ * 收尾时把测试进程一并结束，worker 跟着死。
+ * 实测日志：`StarPivotWorker: session start seconds=0` 紧跟着 `Timeout: ...`，
+ * 服务刚监听上就被收走 —— 用户看到的就是「激活了但不提供服务」。
+ *
+ * 给到 12 小时（MAX_RUN_SECONDS 的上限也是 12 小时），足够覆盖一个工作日。
+ */
+const WORKER_WAIT: number = 43200;
+
 export class LaunchResult {
   installed: boolean = false;
   /** 命令已交给设备侧 shell 调度 */
@@ -210,7 +223,7 @@ export class BackgroundHost {
       'aa test -b ' + bundle + ' -m ' + WORKER_MODULE +
       ' -s unittest ' + WORKER_RUNNER +
       ' -s mode ' + WORKER_MODE +
-      ' -s seconds ' + seconds + ' -w 3; ' +
+      ' -s seconds ' + seconds + ' -w ' + WORKER_WAIT + '; ' +
       'echo SP_COMMAND_FINISHED';
     return "/bin/nohup /bin/setsid /bin/sh -c '" + inner + "' </dev/null >" + WORKER_LOG +
       ' 2>&1 & echo SP_SCHEDULED';

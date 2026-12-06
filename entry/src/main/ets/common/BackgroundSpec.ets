@@ -24,6 +24,28 @@ export const STATUS_FILE: string = 'background-status.json';
 /** 停止标记（主模块写、工作模块读，读到就自行退出） */
 export const STOP_FILE: string = 'background-stop.flag';
 
+/**
+ * 网关配置的共享传递文件。
+ *
+ * 为什么不用 preferences：HarmonyOS 的 preferences 是**按模块隔离**的
+ * （实测落在 haps/entry/preferences/ 下），worker 跑在 entry_test 模块里，
+ * 用它自己的 context 去 getPreferences('starpivot') 读到的是另一个目录 ——
+ * 于是 token / port 全是空的，worker 只能 "读不到网关配置，仅维持心跳"。
+ *
+ * files 目录则是 base 级共享（/data/app/el2/100/base/<bundle>/files/），
+ * 同 bundle 的所有模块都能读写，状态文件与停止标记也正是靠它工作的。
+ */
+export const API_CONFIG_FILE: string = 'api-config.json';
+
+/** 网关配置的结构，主模块写、工作模块读 */
+export class ApiConfig {
+  apiOn: boolean = false;
+  apiPort: number = 18790;
+  token: string = '';
+  apiShell: boolean = false;
+  updatedAt: number = 0;
+}
+
 /** 心跳间隔 */
 export const HEARTBEAT_MS: number = 2000;
 /** 超过这个时间没有心跳就判离线（心跳间隔的 3 倍） */

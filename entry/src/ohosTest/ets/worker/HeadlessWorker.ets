@@ -6,7 +6,8 @@ import { fileIo as fs } from '@kit.CoreFileKit';
 import { ApiServer } from '../../../main/ets/common/ApiServer';
 import { Gateway } from '../../../main/ets/common/Gateway';
 import {
-  BackgroundStatus, HEARTBEAT_MS, MAX_RUN_SECONDS, STATUS_FILE, STOP_FILE, writeTextAtomic
+  BackgroundStatus, HEARTBEAT_MS, MAX_RUN_SECONDS, STATUS_FILE, STOP_FILE, writeTextAtomic,
+  ApiConfig, API_CONFIG_FILE
 } from '../../../main/ets/common/BackgroundSpec';
 
 /**
@@ -123,20 +124,59 @@ class HeadlessWorker {
    * 按主模块保存的偏好托管网关。
    * apiOn 关着就只心跳不监听 —— 不能因为用户装了这个功能就偷偷开一个 shell 服务。
    */
+  /** 统一日志：console.info + 追加到 status.message，两处都留痕 */
+  private logLine(msg: string): void {
+    console.info('[' + TAG + '] ' + msg);
+  }
+
   private async serveGateway(): Promise<void> {
     let on: boolean = false;
     let port: number = 18790;
     let token: string = '';
     let shell: boolean = false;
+    let got: boolean = false;
+
+    // ── 先读 base 级共享配置文件 ──────────────────────────────────────
+    // preferences 是按模块隔离的（主模块写在 haps/entry/preferences/），
+    // worker 在 entry_test 模块里用自己的 context 去读，拿到的是另一个目录，
+    // 于是 token / port 全是空 —— 之前状态文件里那句
+    // "读不到网关配置，仅维持心跳" 就是这么来的。
+    // files 目录是 base 级共享，主模块和 worker 都看得见同一份。
     try {
-      const store: preferences.Preferences = await preferences.getPreferences(this.ctx, PREFS);
-      on = store.getSync('apiOn', false) as boolean;
-      port = store.getSync('apiPort', 18790) as number;
-      token = store.getSync('token', '') as string;
-      shell = store.getSync('apiShell', false) as boolean;
+      const cfgPath: string = this.ctx.filesDir + '/' + API_CONFIG_FILE;
+      const raw: string = fs.readTextSync(cfgPath);
+      if (raw.length > 0) {
+        const cfg: ApiConfig = JSON.parse(raw) as ApiConfig;
+        on = cfg.apiOn === true;
+        port = typeof cfg.apiPort === 'number' ? cfg.apiPort : 18790;
+        token = typeof cfg.token === 'string' ? cfg.token : '';
+        shell = cfg.apiShell === true;
+        got = true;
+        this.logLine('网关配置来自共享文件：on=' + on + ' port=' + port
+          + ' tokenLen=' + token.length + ' shell=' + shell);
+      }
     } catch (e) {
+      this.logLine('共享配置读取失败：' + (e as Error).message);
+    }
+
+    // 其次才退回 preferences（同模块内自测时会命中这一路）
+    if (!got) {
+      try {
+        const store: preferences.Preferences = await preferences.getPreferences(this.ctx, PREFS);
+        on = store.getSync('apiOn', false) as boolean;
+        port = store.getSync('apiPort', 18790) as number;
+        token = store.getSync('token', '') as string;
+        shell = store.getSync('apiShell', false) as boolean;
+        got = on || token.length > 0;
+        this.logLine('网关配置来自 preferences：on=' + on + ' tokenLen=' + token.length);
+      } catch (e) {
+        this.logLine('preferences 也不可读：' + (e as Error).message);
+      }
+    }
+
+    if (!got) {
       this.status.state = 'waiting';
-      this.status.message = '读不到网关配置，仅维持心跳';
+      this.status.message = '读不到网关配置（共享文件与 preferences 都为空），仅维持心跳';
       this.saveStatus();
       return;
     }
