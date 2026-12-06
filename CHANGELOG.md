@@ -1,5 +1,30 @@
 > 面向使用者的完整对比（含行为变化与升级注意）见各版本的 `docs/更新说明-相对X.md`。
 
+## 1.2.7.1 — 2026-12-06
+
+### `-d` 也不是解：bms 按调用方身份决定校验路径
+
+1.2.7 给 `bm install` 加了 `-d`，报错原样不变（`9568257 / fail to verify pkcs7
+file`，连「仅 -d」兜底路径同样失败）。
+
+所以卡的不是参数，是**调用方身份**：
+
+| 通道 | 调用方 | bms 的校验路径 |
+|---|---|---|
+| `hdc install` | hdcd(root) | 允许 debug 签名，debug profile 正常验过 |
+| 应用内 `bm install` | uid 2000 | **只认 release 规则**，debug profile 的 `debug-info` 在该路径下解析不了 → 9568257 |
+
+### 改法：worker 本身改成 release 签名
+
+- `tools/strip-worker.py`：worker 的 `module.json` → `app.debug=false`、
+  `buildMode=release`（与主包一致）
+- `scripts/build-all.sh` 新增 `make_release_profile()` / `sign_hap_release()`：
+  worker 用 `type=release` profile 签名（无 debug-info/device-ids，
+  `bundle-info.distribution-certificate`，`app-distribution-type=app_gallery`，
+  签发链 `OpenHarmonyProfileRelease.pem` + `openharmony application profile release`）
+- 主包**保持 debug 签名**：已装用户是 debug 链装上的，`hdc install -r` 覆盖升级
+  要求签名链一致，主包换链会被判签名不匹配拒装
+
 ## 1.2.7 — 2026-12-06
 
 ### 9568257 根因：`bm install` 少了 `-d`

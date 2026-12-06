@@ -54,6 +54,17 @@ def strip(src, dst, drop=('ets/sourceMaps.map',)):
                     print(f"  删除 {it.filename}（-{it.file_size:,} B）")
                     continue
                 data = zin.read(it.filename)
+                if it.filename == 'module.json':
+                    # worker 必须按 release 语义签：bms 对应用内 uid 2000 的安装请求
+                    # 只走 release 校验路径。debug=true 的 app 字段会与 release
+                    # profile 冲突（报 9568257），所以这里跟主包对齐成 release。
+                    import json as _jm
+                    d = _jm.loads(data.decode('utf-8'))
+                    before = (d['app'].get('debug'), d['app'].get('buildMode'))
+                    d['app']['debug'] = False
+                    d['app']['buildMode'] = 'release'
+                    data = _jm.dumps(d, ensure_ascii=False, indent=2).encode('utf-8')
+                    print(f"  module.json 改 release：debug/buildMode {before} → (False, release)")
                 if it.filename == 'pack.info' and mod_name:
                     data, dropped = fix_pack_info(data, mod_name)
                     if dropped:

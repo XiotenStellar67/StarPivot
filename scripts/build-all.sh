@@ -81,7 +81,49 @@ sign_profile() {
   echo "   profile 已签（bundle-name=$BUNDLE）"
 }
 
-sign_hap() {   # $1=in $2=out
+make_release_profile() {
+  # release 签名需要一份 type=release 的 profile：没有 debug-info/device-ids，
+  # bundle-info 用 distribution-certificate（而不是 development-certificate）。
+  # 为什么必须走 release：bms 按调用方权限决定校验级别，应用内 bm install
+  # 是 uid 2000，不被允许安装 debug 签名的包，于是按 release 规则去验 debug
+  # profile 的 pkcs7 —— debug-info 字段在 release 路径下解析不了，直接报
+  # 9568257 "fail to verify pkcs7 file"。加 -d 也改不了这个判定。
+  java -jar "$LIB/hap-sign-tool.jar" -version >/dev/null 2>&1 || true
+  keytool -exportcert -alias "openharmony application release" \
+    -keystore "$LIB/OpenHarmony.p12" -storepass 123456 -rfc \
+    -file "$TMP/leaf.pem" > /dev/null 2>&1
+  python3 - "$PROFILE_TMPL" "$TMP/profile_rel.json" "$BUNDLE" "$TMP/leaf.pem" <<'PY'
+import json, sys, time
+tmpl, out, bundle, leaf = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+d = json.load(open(tmpl, encoding='utf-8'))
+now = int(time.time())
+d['type'] = 'release'
+d['app-distribution-type'] = 'app_gallery'
+d['validity'] = {'not-before': now - 86400, 'not-after': now + 10 * 365 * 86400}
+d.pop('debug-info', None)
+cert = open(leaf, encoding='utf-8').read()
+bi = {
+    'developer-id': 'OpenHarmony',
+    'distribution-certificate': cert,
+    'bundle-name': bundle,
+    'apl': 'normal',
+    'app-feature': 'hos_normal_app',
+}
+d['bundle-info'] = bi
+d.setdefault('acls', {'allowed-acls': ['']})
+d.setdefault('permissions', {'restricted-permissions': []})
+json.dump(d, open(out, 'w', encoding='utf-8'), ensure_ascii=False, indent=2)
+print(f"   release profile: bundle={bundle} type=release dist=app_gallery")
+PY
+  java -jar "$LIB/hap-sign-tool.jar" sign-profile -mode localSign \
+    -keyAlias "openharmony application profile release" -signAlg SHA256withECDSA \
+    -profileCertFile "$LIB/OpenHarmonyProfileRelease.pem" -inFile "$TMP/profile_rel.json" \
+    -keystoreFile "$LIB/OpenHarmony.p12" -outFile "$TMP/profile_rel.p7b" \
+    -keyPwd 123456 -keystorePwd 123456 > /dev/null
+  echo "   release profile 已签"
+}
+
+sign_hap() {   # $1=in $2=out   （用 debug profile，主包走 hdc 通道用）
   java -jar "$LIB/hap-sign-tool.jar" sign-app -mode localSign \
     -keyAlias "openharmony application release" -signAlg SHA256withECDSA \
     -appCertFile "$CRT" -profileFile "$TMP/profile.p7b" \
@@ -90,9 +132,18 @@ sign_hap() {   # $1=in $2=out
     | grep -E "Sign Hap success|sign-app success|ERROR" || true
 }
 
-echo "== 3/5 签工作模块（bm install 要验签，未签名必被拒）"
-sign_profile
-sign_hap "$RAW_WORKER" "$WORKER"
+sign_hap_release() {   # $1=in $2=out   （worker 专用，release 签名）
+  java -jar "$LIB/hap-sign-tool.jar" sign-app -mode localSign \
+    -keyAlias "openharmony application release" -signAlg SHA256withECDSA \
+    -appCertFile "$CRT" -profileFile "$TMP/profile_rel.p7b" \
+    -inFile "$1" -outFile "$2" \
+    -keystoreFile "$LIB/OpenHarmony.p12" -keyPwd 123456 -keystorePwd 123456 \
+    | grep -E "Sign Hap success|sign-app success|ERROR" || true
+}
+
+echo "== 3/5 签工作模块（release 签名：bms 对 uid 2000 只认 release 规则）"
+make_release_profile
+sign_hap_release "$RAW_WORKER" "$WORKER"
 [[ -f "$WORKER" ]] || { echo "工作模块签名失败" >&2; exit 1; }
 
 echo "== 4/5 内嵌工作模块（$BUNDLE / entry_test / $VERSION_CODE）"
@@ -103,6 +154,9 @@ python3 tools/embed-worker.py \
 
 echo "== 5/5 主包签名"
 if [[ "$SIGN_MAIN" == "1" ]]; then
+  # 主包继续用 debug 签名：已装用户是 debug 签名装上的，hdc install -r
+  # 覆盖升级要求签名链一致，换 release 会被判签名不匹配拒绝覆盖。
+  sign_profile
   SIGNED="$OUT/entry-default-signed.hap"
   sign_hap "$MAIN" "$SIGNED"
   java -jar "$LIB/hap-sign-tool.jar" verify-app -inFile "$SIGNED" \
