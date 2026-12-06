@@ -145,20 +145,28 @@ $env:DEVECO_HOME = "D:\Program Files\Huawei\DevEco Studio"
 
 | 方式 | 怎么做 | 能用到什么 |
 |---|---|---|
-| **小白调试助手**（推荐） | 登录你自己的华为账号 →「选择 HAP」装主包 → 再装 `worker-x.y.z.hap`（顺序不能反）。自动重签内外两层，不用 DevEco/SDK/命令行 | 全部功能，含「后台常驻」 |
-| **hdc 命令行** | `hdc install -r StarPivot-x.y.z-signed.hap`，再 `hdc install worker-x.y.z.hap` | 大部分机型可用；部分固件对第三方签名收得紧 |
+| **小白调试助手**（推荐） | 登录你自己的华为账号 →「选择 HAP」装主包 → 再装 `worker-x.y.z.hap`（顺序不能反）。自动重签，不用 DevEco/SDK/命令行 | 全部功能，含「后台常驻」 |
+| **hdc 命令行** | `hdc install -r StarPivot-x.y.z-signed.hap`，再 `hdc install worker-x.y.z.hap` | 大部分机型可用；worker 被拒则按下面重签它 |
 | **长时任务** | 只装主包，「概览」页打开后台常驻 | 后台不被冻结；**划卡即停** |
 
 换签名链（用你自己的证书重签内外两层）有两种做法，都不需要重新编译：
 
 ```sh
-# A. 对已发布包做后处理
-python3 tools/resign-hap.py --hap StarPivot-1.2.7.1-signed.hap \
+# A. 只重签独立的后台模块（手动安装 worker 的场景，最常见）
+python3 tools/resign-hap.py --worker-only --hap worker-1.2.7.2.hap \
   --cer debug.cer --p7b debug.p7b --keystore debug.p12 --alias debugKey
 
-# B. 从源码构建时直接用你的材料
+# B. 重签主包（含内置 worker，不手动装 worker 时用）
+python3 tools/resign-hap.py --hap StarPivot-1.2.7.2-signed.hap \
+  --cer debug.cer --p7b debug.p7b --keystore debug.p12 --alias debugKey
+
+# C. 从源码构建时直接用你的材料
 ./scripts/build-all.sh --sign --release --signkit=my-kit
 ```
+
+> **后台模块是独立的附加模块**（`worker-x.y.z.hap`，约 740 KB），可以单独下载、单独
+> 重签、单独安装 —— 不必让 app 自己在机内搬运。应用没法给自己签名，这条路才是
+> 一次成功的：主包先装，worker 后装，两者签名一致。
 
 > ⚠️ 换签名链等于换应用身份：新包**不能覆盖升级**社区签名的旧包，必须先卸载，
 > 卸载会清掉 token、hdc key、PIN、主题、端口配置。完整步骤见

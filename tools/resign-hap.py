@@ -156,6 +156,9 @@ def main():
     ap.add_argument("--keystore", help="你的密钥库 debug.p12/.jks")
     ap.add_argument("--alias", help="密钥别名")
     ap.add_argument("--out", help="输出文件名")
+    ap.add_argument("--worker-only", action="store_true",
+                    help="只重签独立的 worker HAP，不做「提取→回填→重签主包」。"
+                         "手动安装场景（hdc install worker.hap / 小白调试助手）用它。")
     ap.add_argument("--algorithm", default="SHA256withECDSA",
                     help="签名算法，默认 SHA256withECDSA（RSA 密钥用 SHA256withRSA）")
     ap.add_argument("--java", help="java 可执行文件路径")
@@ -171,6 +174,35 @@ def main():
     hap = str(Path(hap).expanduser())
     if not Path(hap).is_file():
         die(f"找不到 {hap}")
+
+    if a.worker_only:
+        # 手动安装路线：worker 是独立可装的附加模块，不做「提取→回填→重签主包」。
+        # 应用自己签不了名，与其让它在机内搬运 750 KB 再被 bms 拒，不如把
+        # worker 交给用户用 hdc / 小白手动装 —— 这里只负责把它换成用户自己的签名。
+        java = find_java()
+        jar = find_sign_tool()
+        cer = str(Path(a.cer or ask("证书 .cer")).expanduser())
+        p7b = str(Path(a.p7b or ask("Profile .p7b")).expanduser())
+        ks = str(Path(a.keystore or ask("密钥库 .p12")).expanduser())
+        alias = a.alias or ask("密钥别名", default="debugKey")
+        for label, p in (("证书", cer), ("Profile", p7b), ("密钥库", ks)):
+            if not Path(p).is_file():
+                die(f"找不到{label}：{p}")
+        ks_pwd = os.environ.get("SP_KEYSTORE_PWD") or ask("密钥库密码 KeystorePwd", secret=True)
+        key_pwd = os.environ.get("SP_KEY_PWD") or ask("密钥密码 KeyPwd（通常与上面相同）", secret=True)
+        op = Path(a.out) if a.out else Path(hap).with_name(
+            Path(hap).stem + "-resigned.hap")
+        if op.resolve() == Path(hap).resolve():
+            die("输出不能覆盖输入包，换一个文件名。")
+        print(f"\n工作模块 : {hap}  ({Path(hap).stat().st_size:,} B)")
+        print(f"输出     : {op}\n")
+        sign_app(java, jar, hap, str(op), cer, p7b, ks, alias,
+                 ks_pwd, key_pwd, a.algorithm)
+        verify_app(java, jar, str(op))
+        print(f"\n[worker-only] 完成 → {op}")
+        print("装法：先装主包，再 hdc install -r " + str(op.name)
+              + "（或小白调试助手选这个文件）")
+        return 0
 
     with zipfile.ZipFile(hap) as z:
         names = set(z.namelist())

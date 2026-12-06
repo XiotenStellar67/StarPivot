@@ -112,12 +112,12 @@ RAW_WORKER="$WORKER_OUT/entry-ohosTest-unsigned.hap"
 # worker 要被逐片 base64 传到设备，体积直接等于安装耗时：先剥离调试产物。
 # sourceMaps.map 在 release 包里纯属冗余，实测占整个 worker 的 57%。
 echo "== 2b/5 剥离 worker 调试产物"
-if [[ "$EXT_SIGN" == "1" ]]; then
-  # 外部调试签名：worker 保持 debug/buildMode=debug，才与用户的 debug profile 匹配
-  python3 tools/strip-worker.py "$RAW_WORKER" "$RAW_WORKER.tmp" --keep-build-mode
-else
-  python3 tools/strip-worker.py "$RAW_WORKER" "$RAW_WORKER.tmp"
-fi
+# worker 一律保持 ohosTest 默认的 debug/buildMode=debug。
+# 1.2.7~1.2.7.1 曾把它改成 release，理由是「bms 对 uid 2000 只认 release 规则」——
+# 那个结论已被证伪：9568257 与 profile 类型无关，是信任根层面的事。
+# 反过来，release 化会让 worker 与用户 DevEco 生成的 debug profile 不匹配，
+# 而手动安装/重签恰恰都走 debug profile。所以这里不再改 buildMode。
+python3 tools/strip-worker.py "$RAW_WORKER" "$RAW_WORKER.tmp" --keep-build-mode
 mv "$RAW_WORKER.tmp" "$RAW_WORKER"
 
 # profile 里的 bundle-name 必须等于包名，否则签出来的包装不上
