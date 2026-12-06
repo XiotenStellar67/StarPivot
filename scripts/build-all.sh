@@ -20,14 +20,67 @@ export PATH="$CT/bin:$CT/tool/node/bin:$JAVA_HOME/bin:$PATH"
 export NODE_HOME="$CT/tool/node"
 
 SIGN_MAIN=0
+SIGNKIT=""
 MODE_ARGS=(-p buildMode=debug)
 for a in "$@"; do
   case "$a" in
     --sign) SIGN_MAIN=1 ;;
     --release) MODE_ARGS=(-p buildMode=release) ;;
+    --signkit=*) SIGNKIT="${a#--signkit=}" ;;
     *) echo "未知参数: $a" >&2; exit 1 ;;
   esac
 done
+
+# ---- 签名材料（默认 OpenHarmony 社区链；--signkit= 换成自己的） ----
+# 为什么需要外部材料：华为商用设备的 bms 只信任华为 CA。应用内安装工作模块
+# 是 uid 2000，走完整严格校验，社区自签链必然 9568257；只有主包与 worker
+# 都用同一套用户自己的华为调试签名，bms 才会接受。
+#
+# 用法：./scripts/build-all.sh --sign --release --signkit=/path/to/kit
+# kit/ 需含 sign.p12、sign.cer、sign.p7b，可选 kit.env：
+#   SIGN_ALIAS=debugKey  SIGN_ALG=SHA256withECDSA  KS_PWD=xxx  KEY_PWD=xxx
+SIGN_ALIAS="openharmony application release"
+SIGN_ALG="SHA256withECDSA"
+APP_CERT="$PROJ/sign/OpenHarmonyApplication.pem"
+KEYSTORE="$LIB/OpenHarmony.p12"
+KS_PWD=123456
+KEY_PWD=123456
+EXT_SIGN=0
+if [[ -n "$SIGNKIT" ]]; then
+  [[ -d "$SIGNKIT" ]] || { echo "signkit 目录不存在：$SIGNKIT" >&2; exit 1; }
+  for f in sign.p12 sign.cer sign.p7b; do
+    [[ -f "$SIGNKIT/$f" ]] || { echo "signkit 缺少 $f：$SIGNKIT/$f" >&2; exit 1; }
+  done
+  # kit.env 逐行解析而不是 source：值里带空格（如签名别名）也不会被当成命令。
+  # 格式：KEY=value，value 无需引号，两侧引号会被剥掉。
+  kit_get() {
+    [[ -f "$SIGNKIT/kit.env" ]] || return 0
+    awk -v k="$1" '
+      /^[[:space:]]*#/ { next }
+      {
+        line=$0
+        sub(/^[[:space:]]+/, "", line)
+        kk = k "="
+        if (index(line, kk) == 1) {
+          v = substr(line, length(kk) + 1)
+          gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+          gsub(/^["\047]/, "", v); gsub(/["\047]$/, "", v)
+          print v; exit
+        }
+      }' "$SIGNKIT/kit.env"
+  }
+  _alias=$(kit_get SIGN_ALIAS); [[ -n "$_alias" ]] || _alias=$(kit_get SIGN_ALIAS_KIT)
+  _alg=$(kit_get SIGN_ALG); _ksp=$(kit_get KS_PWD); _kyp=$(kit_get KEY_PWD)
+  SIGN_ALIAS="${_alias:-debugKey}"
+  SIGN_ALG="${_alg:-SHA256withECDSA}"
+  KS_PWD="$_ksp"; KEY_PWD="${_kyp:-$_ksp}"
+  [[ -n "$KS_PWD" ]] || { echo "signkit 需要密码：kit.env 里设 KS_PWD" >&2; exit 1; }
+  APP_CERT="$SIGNKIT/sign.cer"
+  KEYSTORE="$SIGNKIT/sign.p12"
+  EXT_PROFILE="$SIGNKIT/sign.p7b"
+  EXT_SIGN=1
+  echo "== 外部签名材料：$SIGNKIT（别名 $SIGN_ALIAS）"
+fi
 
 OUT="$PROJ/entry/build/default/outputs/default"
 MAIN="$OUT/entry-default-unsigned.hap"
@@ -59,7 +112,12 @@ RAW_WORKER="$WORKER_OUT/entry-ohosTest-unsigned.hap"
 # worker 要被逐片 base64 传到设备，体积直接等于安装耗时：先剥离调试产物。
 # sourceMaps.map 在 release 包里纯属冗余，实测占整个 worker 的 57%。
 echo "== 2b/5 剥离 worker 调试产物"
-python3 tools/strip-worker.py "$RAW_WORKER" "$RAW_WORKER.tmp"
+if [[ "$EXT_SIGN" == "1" ]]; then
+  # 外部调试签名：worker 保持 debug/buildMode=debug，才与用户的 debug profile 匹配
+  python3 tools/strip-worker.py "$RAW_WORKER" "$RAW_WORKER.tmp" --keep-build-mode
+else
+  python3 tools/strip-worker.py "$RAW_WORKER" "$RAW_WORKER.tmp"
+fi
 mv "$RAW_WORKER.tmp" "$RAW_WORKER"
 
 # profile 里的 bundle-name 必须等于包名，否则签出来的包装不上
@@ -125,25 +183,31 @@ PY
 
 sign_hap() {   # $1=in $2=out   （用 debug profile，主包走 hdc 通道用）
   java -jar "$LIB/hap-sign-tool.jar" sign-app -mode localSign \
-    -keyAlias "openharmony application release" -signAlg SHA256withECDSA \
-    -appCertFile "$CRT" -profileFile "$TMP/profile.p7b" \
+    -keyAlias "$SIGN_ALIAS" -signAlg "$SIGN_ALG" \
+    -appCertFile "$APP_CERT" -profileFile "${CUR_PROFILE:-$TMP/profile.p7b}" \
     -inFile "$1" -outFile "$2" \
-    -keystoreFile "$LIB/OpenHarmony.p12" -keyPwd 123456 -keystorePwd 123456 \
+    -keystoreFile "$KEYSTORE" -keyPwd "$KEY_PWD" -keystorePwd "$KS_PWD" \
     | grep -E "Sign Hap success|sign-app success|ERROR" || true
 }
 
 sign_hap_release() {   # $1=in $2=out   （worker 专用，release 签名）
   java -jar "$LIB/hap-sign-tool.jar" sign-app -mode localSign \
-    -keyAlias "openharmony application release" -signAlg SHA256withECDSA \
-    -appCertFile "$CRT" -profileFile "$TMP/profile_rel.p7b" \
+    -keyAlias "$SIGN_ALIAS" -signAlg "$SIGN_ALG" \
+    -appCertFile "$APP_CERT" -profileFile "${CUR_PROFILE:-$TMP/profile_rel.p7b}" \
     -inFile "$1" -outFile "$2" \
-    -keystoreFile "$LIB/OpenHarmony.p12" -keyPwd 123456 -keystorePwd 123456 \
+    -keystoreFile "$KEYSTORE" -keyPwd "$KEY_PWD" -keystorePwd "$KS_PWD" \
     | grep -E "Sign Hap success|sign-app success|ERROR" || true
 }
 
-echo "== 3/5 签工作模块（release 签名：bms 对 uid 2000 只认 release 规则）"
-make_release_profile
-sign_hap_release "$RAW_WORKER" "$WORKER"
+if [[ "$EXT_SIGN" == "1" ]]; then
+  echo "== 3/5 签工作模块（外部调试签名，与主包同链）"
+  CUR_PROFILE="$EXT_PROFILE"
+  sign_hap "$RAW_WORKER" "$WORKER"
+else
+  echo "== 3/5 签工作模块（release 签名：bms 对 uid 2000 只认 release 规则）"
+  make_release_profile
+  sign_hap_release "$RAW_WORKER" "$WORKER"
+fi
 [[ -f "$WORKER" ]] || { echo "工作模块签名失败" >&2; exit 1; }
 
 echo "== 4/5 内嵌工作模块（$BUNDLE / entry_test / $VERSION_CODE）"
@@ -156,7 +220,12 @@ echo "== 5/5 主包签名"
 if [[ "$SIGN_MAIN" == "1" ]]; then
   # 主包继续用 debug 签名：已装用户是 debug 签名装上的，hdc install -r
   # 覆盖升级要求签名链一致，换 release 会被判签名不匹配拒绝覆盖。
-  sign_profile
+  if [[ "$EXT_SIGN" == "1" ]]; then
+    CUR_PROFILE="$EXT_PROFILE"
+    echo "  （使用外部 profile，不生成社区链 profile）"
+  else
+    sign_profile
+  fi
   SIGNED="$OUT/entry-default-signed.hap"
   sign_hap "$MAIN" "$SIGNED"
   java -jar "$LIB/hap-sign-tool.jar" verify-app -inFile "$SIGNED" \

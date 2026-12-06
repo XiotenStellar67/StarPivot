@@ -35,7 +35,7 @@ def fix_pack_info(raw, module_name):
     return json.dumps(d, ensure_ascii=False).encode('utf-8'), dropped
 
 
-def strip(src, dst, drop=('ets/sourceMaps.map',)):
+def strip(src, dst, drop=('ets/sourceMaps.map',), keep_build_mode=False):
     with zipfile.ZipFile(src) as zin:
         names = set(zin.namelist())
         missing = [d for d in drop if d not in names]
@@ -54,7 +54,7 @@ def strip(src, dst, drop=('ets/sourceMaps.map',)):
                     print(f"  删除 {it.filename}（-{it.file_size:,} B）")
                     continue
                 data = zin.read(it.filename)
-                if it.filename == 'module.json':
+                if it.filename == 'module.json' and not keep_build_mode:
                     # worker 必须按 release 语义签：bms 对应用内 uid 2000 的安装请求
                     # 只走 release 校验路径。debug=true 的 app 字段会与 release
                     # profile 冲突（报 9568257），所以这里跟主包对齐成 release。
@@ -88,6 +88,11 @@ def strip(src, dst, drop=('ets/sourceMaps.map',)):
     return b1
 
 if __name__ == '__main__':
-    src = sys.argv[1]
-    dst = sys.argv[2] if len(sys.argv) > 2 else src
-    strip(src, dst)
+    args = [a for a in sys.argv[1:] if not a.startswith('--')]
+    flags = {a for a in sys.argv[1:] if a.startswith('--')}
+    src = args[0]
+    dst = args[1] if len(args) > 1 else src
+    # --keep-build-mode：用外部调试签名（DevEco 自动签名）构建时，worker 必须
+    # 保持 ohosTest 默认的 debug/buildMode=debug，才能与用户的 debug profile 匹配。
+    # 默认（社区链 + release profile）才把 worker 改成 release。
+    strip(src, dst, keep_build_mode='--keep-build-mode' in flags)
