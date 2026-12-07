@@ -217,18 +217,73 @@ export class ApiServer {
   private dispatch(client: socket.TCPSocketConnection, method: string, path: string,
                    body: string, token: string): void {
     this.logger('请求 ' + method + ' ' + path);
-    // 全部请求排队串行：底层 hdcd 会话只有一条，并发会让回包错位、甚至卡死整条通道
+    // 健康检查不进队列：它只读缓存/探活，排在一条卡住的命令后面就等于整个网关失联
+    if (path === '/v1/ping') {
+      this.replyFast(client, method, path, body, token, 2000,
+        '{"ok":true,"service":"starpivot","version":"' + this.ver() + '","port":' + this.port + ',"broker":false}');
+      return;
+    }
+    // 其余请求排队串行：底层 hdcd 会话只有一条，并发会让回包错位、甚至卡死整条通道
     const job: () => Promise<void> = async (): Promise<void> => {
+      let done: boolean = false;
+      // 队列兜底：任何一条命令卡住都不能把后面所有请求一起拖死（改之前只能杀进程重启）
+      const timer: number = setTimeout(() => {
+        if (done) {
+          return;
+        }
+        done = true;
+        Gateway.abortChannel();
+        this.logger('请求超时，已重置 shell 通道: ' + method + ' ' + path);
+        this.reply(client, 504, '{"ok":false,"code":504,"error":"shell 通道超时（35 秒），已重置，请重试"}');
+      }, 35000);
       try {
         const payload: string = await this.route(method, path, body, token);
+        if (done) {
+          return;
+        }
+        done = true;
+        clearTimeout(timer);
         const code: number = payload.indexOf('"code":401') >= 0 ? 401 : 200;
         this.reply(client, code, payload);
       } catch (e) {
+        if (done) {
+          return;
+        }
+        done = true;
+        clearTimeout(timer);
         this.logger('路由异常: ' + JSON.stringify(e));
         this.reply(client, 500, '{"ok":false,"error":"internal error"}');
       }
     };
     this.queue = this.queue.then(job, job);
+  }
+
+  /** 不进队列的快速回应：超过 deadline 就用兜底 body 回，保证探活永远有答案 */
+  private replyFast(client: socket.TCPSocketConnection, method: string, path: string, body: string,
+                    token: string, deadlineMs: number, fallback: string): void {
+    let done: boolean = false;
+    const timer: number = setTimeout(() => {
+      if (done) {
+        return;
+      }
+      done = true;
+      this.reply(client, 200, fallback);
+    }, deadlineMs);
+    this.route(method, path, body, token).then((payload: string) => {
+      if (done) {
+        return;
+      }
+      done = true;
+      clearTimeout(timer);
+      this.reply(client, 200, payload);
+    }).catch(() => {
+      if (done) {
+        return;
+      }
+      done = true;
+      clearTimeout(timer);
+      this.reply(client, 200, fallback);
+    });
   }
 
   private reply(client: socket.TCPSocketConnection, code: number, payload: string): void {

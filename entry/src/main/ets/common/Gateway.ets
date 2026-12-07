@@ -193,6 +193,11 @@ export class Gateway {
     }
   }
 
+  /** 硬超时兜底：断链并丢弃卡死的锁链，让下一条命令能重新建连（ApiServer 的队列超时用） */
+  static abortChannel(): void {
+    LocalHdc.abort();
+  }
+
   /** 大输出命令统一带结束标记：收到哨兵就立刻返回，不靠空闲窗口猜，避免白等与截断 */
   static async execMarked(cmd: string, timeout: number = 20000): Promise<ExecResult> {
     return await Gateway.exec(cmd + '; echo; echo @@SPEND@@', timeout, '@@SPEND@@');

@@ -1128,6 +1128,16 @@ export class LocalHdc {
     LocalHdc.resetRx();
   }
 
+  /**
+   * 硬超时兜底：断链 + 丢弃卡死的锁链。
+   * exec 正常走 finally 会 release；可一旦某次等待不可中断，锁链就永远挂着，
+   * 后面的请求只能一起等死 —— 这里直接换一条新锁链，让下一条命令重新建连。
+   */
+  static abort(): void {
+    LocalHdc.close();
+    LocalHdc.lock = Promise.resolve();
+  }
+
   /** 在已鉴权连接上执行一条 shell 命令；endMark 非空时收到该标记立即结束，不必空等 */
   static async rawExec(cmd: string, timeout: number, endMark: string = ''): Promise<string> {
     LocalHdc.chn++;
