@@ -4,12 +4,12 @@
   "artifacts": {
     "release": {
       "file": "StarPivot-1.2.7.32-release.hap",
-      "bytes": 1978593,
-      "sha256": "fa95d3b927760ac6268986f7103415e36035f4146fc945652670efa4a46add73",
+      "bytes": 1999706,
+      "sha256": "673c2b9c4b63a59a2c7c97474e1238b976a8cf7e8d75495098a00b38d56803d9",
       "embeddedWorker": {
-        "bytes": 1145200,
-        "sha256": "f14af4286b1e8924897ef38145c1623d95e82691d986629c92fa76c16eda7fe4",
-        "manifestSha256": "f14af4286b1e8924897ef38145c1623d95e82691d986629c92fa76c16eda7fe4",
+        "bytes": 1145003,
+        "sha256": "710325d577c1f26aa02238014d4b0296ce896c69328a196a88a79c7d936356e9",
+        "manifestSha256": "710325d577c1f26aa02238014d4b0296ce896c69328a196a88a79c7d936356e9",
         "versionCode": 10020102,
         "anchorFound": true,
         "profileType": "release",
@@ -18,12 +18,12 @@
     },
     "debug": {
       "file": "StarPivot-1.2.7.32-debug.hap",
-      "bytes": 2385493,
-      "sha256": "a360b06dd454cad6e5e75e2d5bc983c68954031766b6828e76cde6dc9b11305f",
+      "bytes": 2427846,
+      "sha256": "c1beb0d550a5d0515a6693d2199dcef3885a9319d8095856651a4df6fc7754de",
       "embeddedWorker": {
-        "bytes": 1145268,
-        "sha256": "93736eae7cda6b88df0b943dca634f7e78d1ab96b7ca77f8bc21df36a507b02b",
-        "manifestSha256": "93736eae7cda6b88df0b943dca634f7e78d1ab96b7ca77f8bc21df36a507b02b",
+        "bytes": 1145073,
+        "sha256": "a58c021889df61de97f57d2b6df40bb8931f1db64dec6598ff79ca98bc419b8b",
+        "manifestSha256": "a58c021889df61de97f57d2b6df40bb8931f1db64dec6598ff79ca98bc419b8b",
         "versionCode": 10020102,
         "anchorFound": true,
         "profileType": "debug",
@@ -32,12 +32,12 @@
     },
     "app": {
       "file": "StarPivot-1.2.7.32.app",
-      "bytes": 1716863,
-      "sha256": "b7f2222ae5d3c52ed7b1ffd709058b5fbcc9021a888ed0f3a488b0c2b9fe853f",
+      "bytes": 2121683,
+      "sha256": "755ca9b88d054d4d1e9af73bf2f051beb872886badc100cdfba3a7699c11e5fc",
       "embeddedWorker": {
-        "bytes": 1145200,
-        "sha256": "f14af4286b1e8924897ef38145c1623d95e82691d986629c92fa76c16eda7fe4",
-        "manifestSha256": "f14af4286b1e8924897ef38145c1623d95e82691d986629c92fa76c16eda7fe4",
+        "bytes": 1145003,
+        "sha256": "710325d577c1f26aa02238014d4b0296ce896c69328a196a88a79c7d936356e9",
+        "manifestSha256": "710325d577c1f26aa02238014d4b0296ce896c69328a196a88a79c7d936356e9",
         "versionCode": 10020102,
         "anchorFound": true,
         "profileType": "release",

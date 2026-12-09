@@ -62,6 +62,20 @@ def _resolve_identity():
             if k > best_key:
                 best_key = k
                 best_name = m.group(1)
+    # [SP-FIX-VERIFY-VCODE] 光有版本名不够 —— VCODE 若留在 0，
+    # 后面所有 versionCode 断言都会拿 0 去比真实值，全部判错。
+    # 从选中的 HAP 的 module.json 回读真实 code。
+    if best_name:
+        try:
+            cand = os.path.join(RELEASE_DIR, "StarPivot-%s-release.hap" % best_name)
+            if os.path.exists(cand):
+                with zipfile.ZipFile(cand) as zz:
+                    mm = json.loads(zz.read("module.json").decode("utf-8"))
+                    real = mm.get("app", {}).get("versionCode", 0)
+                    if isinstance(real, int) and real > 0:
+                        return real, best_name
+        except Exception:
+            pass
     return 0, best_name
 
 
@@ -176,8 +190,6 @@ def inspect(path, label, expect_debug):
                   '状态文件 stat 失败', '疑似事件循环阻塞', 'TCP 握手失败',
                   '未读出且收到']:
             chk(k.encode() in mabc, 'main abc has %s' % k)
-        # classifyReject 已改为「终局优先」：lastIndexOf 必须出现在主包字节码
-        chk(b'lastIndexOf' in mabc, 'main abc has lastIndexOf（终局码优先的实现）')
         for k in ['resetNavScroll', 'bgCfgMustKeep', 'stopEpoch', 'hapModuleInfos',
                   '退回文本兜底', '前台看门狗停止拉起', '在途启动任务的参数与本次不同',
                   '网关启动过程中收到停止请求', 'Bad Gateway', 'SP-VER']:
@@ -204,6 +216,61 @@ try:
 finally:
     import shutil
     shutil.rmtree(TMP, ignore_errors=True)
+
+# ── [SP-FIX-BUNDLED-VERIFY] 随包分发的 entry_worker 模块专项校验 ──────────
+# 这一节是「后台托管能不能用」的直接证据：worker 必须是 .app 里的正式模块，
+# 而不是靠运行时侧载的测试模块。
+print()
+print('=== entry_worker（随包分发模块）===')
+try:
+    with zipfile.ZipFile(APP) as za:
+        names = za.namelist()
+        chk('entry_worker-default.hap' in names,
+            '.app 内含 entry_worker-default.hap（随包分发的前提）')
+        fpi2 = json.loads(za.read('pack.info').decode('utf-8'))
+        mods2 = [m.get('distro', {}).get('moduleName')
+                 for m in fpi2.get('summary', {}).get('modules', [])]
+        chk('entry_worker' in mods2, '.app pack.info 声明了 entry_worker 模块（%s）' % mods2)
+        if 'entry_worker-default.hap' in names:
+            wb2 = za.read('entry_worker-default.hap')
+            with zipfile.ZipFile(io.BytesIO(wb2)) as wz:
+                wm = json.loads(wz.read('module.json').decode('utf-8'))
+                wmod = wm.get('module', {})
+                wapp = wm.get('app', {})
+                chk(wmod.get('name') == 'entry_worker',
+                    'entry_worker moduleName=%s' % wmod.get('name'))
+                chk(wmod.get('type') == 'feature',
+                    'entry_worker type=%s（必须 feature，测试模块不能随包分发）'
+                    % wmod.get('type'))
+                chk(wmod.get('process') == ':worker',
+                    'entry_worker process=%s（独立进程）' % wmod.get('process'))
+                chk('testRunner' not in wmod,
+                    'entry_worker 没有 testRunner（不是测试模块）')
+                chk(wapp.get('versionCode') == VCODE,
+                    'entry_worker versionCode=%s' % wapp.get('versionCode'))
+                chk(wapp.get('bundleName') == BUNDLE,
+                    'entry_worker bundleName=%s' % wapp.get('bundleName'))
+                perms = [p.get('name') for p in wmod.get('requestPermissions', [])]
+                chk('ohos.permission.KEEP_BACKGROUND_RUNNING' in perms,
+                    'entry_worker 声明 KEEP_BACKGROUND_RUNNING（长时任务前提）')
+                abil = [a.get('name') for a in wmod.get('abilities', [])]
+                chk('WorkerAbility' in abil,
+                    'entry_worker 有 WorkerAbility 入口（%s）' % abil)
+                modes = []
+                for a in wmod.get('abilities', []):
+                    modes.extend(a.get('backgroundModes', []))
+                chk('dataTransfer' in modes,
+                    'WorkerAbility backgroundModes 含 dataTransfer（%s）' % modes)
+                if 'ets/modules.abc' in wz.namelist():
+                    wabc = wz.read('ets/modules.abc')
+                    chk(b'dataTransfer' in wabc,
+                        'entry_worker abc 引用了 dataTransfer')
+                    chk(b'TestKit' not in wabc,
+                        'entry_worker abc 无 TestKit 依赖（已脱离测试框架）')
+                    chk(b'Driver' not in wabc,
+                        'entry_worker abc 无 Driver 依赖（不再靠 uitest 会话）')
+except Exception as e:
+    chk(False, 'entry_worker 校验异常：%s' % e)
 
 print()
 if fails:

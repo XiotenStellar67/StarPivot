@@ -7,10 +7,17 @@ import { Gateway } from './Gateway';
 import { InstallProgress, WorkerInstaller, WorkerManifest } from './WorkerInstaller';
 import {
   BackgroundStatus, Liveness, LOAD_BROKEN, LOAD_MISSING, LOAD_OK, LOAD_OVERSIZE, LOAD_UNREADABLE,
+  BUNDLED_ABILITY, BUNDLED_MODULE, LIVE_BROKEN, LIVE_EXPIRED, LIVE_FRESH,
+  LIVE_FROZEN, LIVE_HEARTBEAT_STALE, USE_BUNDLED_WORKER,
   MAX_RUN_SECONDS, PROBE_MIN_GAP_MS, PROBE_TIMEOUT_MS, PROBE_TOTAL_MS, ProbeSnapshot, STATUS_FILE, STATUS_MAX_BYTES, STOP_FILE, StatusLoad,
   WORKER_MODE, WORKER_MODULE, WORKER_RUNNER, isOnline, judgeLiveness, parseStatusRaw, removeQuietly,
   shouldProbe, writeTextAtomic
 } from './BackgroundSpec';
+import {
+  BgEvent, BY_HOST, BY_SYSTEM, BY_USER, EV_ACTIVATED, EV_EXPIRED, EV_FROZEN_SUSPECT,
+  EV_HEARTBEAT_STALE, EV_RECOVERED, EV_STATUS_CORRUPTED, EV_STATUS_REWOUND, EV_STOPPED,
+  HISTORY_FILE, HistoryLoad, HistoryRecorder
+} from './BackgroundHistory';
 
 /**
  * BackgroundHost —— 后台常驻的总入口（主模块侧）。
@@ -56,6 +63,7 @@ const WORKER_LOG: string = '/data/local/tmp/starpivot-worker.log';
 // [DSH-FIX-P02] 恢复为 MAX_RUN_SECONDS，避免 aa test 在 HeadlessWorker 初始化/长期驻留期间提前超时杀进程
 const WORKER_WAIT: number = MAX_RUN_SECONDS;
 
+
 /**
  * 一次探测会话的取消凭据 —— 同时持有 socket 句柄。
  *
@@ -96,12 +104,19 @@ export class ProbeSession {
     if (this.closed) {
       return;
     }
-    this.closed = true;
+    // [SP-FIX-CLOSE-ORDER] closed 必须**在拿到非空 socket 之后**才置位。
+    //
+    // 原写法先把 closed 置 true 再取 sock，于是出现这个隐患：
+    // 若第一次调用时 sock 还是 null（比如 attach 尚未发生），closed 会永久为 true；
+    // 之后 attach 进来的 socket 再调 closeOnce 会直接 return —— **永远关不掉**。
+    // 当前执行路径不可达（attach 在定时器创建前同步完成），但这是「顺序恰好救了它」，
+    // 不是设计上不成立。顺序调整后，任何调用次序都不会漏关。
     const s: socket.TCPSocket | null = this.sock;
-    this.sock = null;
     if (s === null) {
       return;
     }
+    this.closed = true;
+    this.sock = null;
     try {
       // off() 只是退订，**不能**取消已 pending 的 send()；
       // 真正让内核回收资源的是 close()。两步都做，避免回调在关闭期间继续写 p。
@@ -110,8 +125,13 @@ export class ProbeSession {
     } catch (e) {
     }
     try {
-      s.close().catch(() => {});
+      s.close().catch((e: Error) => {
+        // close 失败要能看见：否则「已发起关闭」会变成一句空话，
+        // 而 fd 是否真的释放无从判断。
+        console.warn('[SP-PROBE] socket close 失败：' + e.message);
+      });
     } catch (e) {
+      console.warn('[SP-PROBE] socket close 抛异常：' + (e as Error).message);
     }
   }
 }
@@ -135,10 +155,23 @@ export class BackgroundHost {
   private probeStartAt: number = 0;
   /** 探测在途标记：并发调用 liveness() 时不重复发请求 */
   private probeInFlight: boolean = false;
+  /**
+   * 事件历史（有界、追加式、单写者）。
+   *
+   * 判活每 1.5 秒算一次、每 2 秒被下一次覆盖 —— 算得再细也留不下。
+   * 这个记录器只做一件事：把**跃变**和时间戳写进磁盘，
+   * 让「它几点被冻结的」「上次是谁停的」这两个问题第一次有答案。
+   */
+  private hist: HistoryRecorder = new HistoryRecorder('');
+  /** 上一次判活的状态值，用于识别跃变（只记变化，不记每次轮询） */
+  private lastLiveState: string = '';
+  /** 上一次见到的心跳时间，用于识别时间回退（重装/恢复会让时间跳回去） */
+  private lastHeartbeatAt: number = 0;
 
   constructor(ctx: common.Context) {
     this.ctx = ctx;
     this.installer = new WorkerInstaller(ctx);
+    this.hist = new HistoryRecorder(this.dir() + '/' + HISTORY_FILE);
   }
 
   // [DSH-FIX-P01] 统一使用 base 级 ApplicationContext.filesDir，与 HeadlessWorker 的 delegator.getAppContext().filesDir 对齐
@@ -323,14 +356,84 @@ export class BackgroundHost {
     // 修法：只有真的发起过探测的那一轮才重读一次；心跳变了就按新的 load 重判
     // （新 load 通常直接命中 LIVE_FRESH，旧快照自然作废）。
     // 没发起探测的分支不重读，避免把「每 1.5 秒一次」的轮询变成两次读盘。
+    // [SP-FIX-HISTORY-HOOK] 记账放在「算完但还没返回」这个位置：
+    // 这是全流程里唯一同时拿到 liveness 结论与心跳事实的地方。
+    // 只记跃变（state 变了才算），否则 1.5 秒一次轮询会把文件写爆。
+    const judged: Liveness = judgeLiveness(load, this.probe, now);
+    this.noteTransition(judged, st);
+
     if (this.probeStartAt === now) {
       const after: StatusLoad = this.statusLoad();
       const stAfter: BackgroundStatus | null = after.ok() ? after.status : null;
       if (stAfter !== null && st !== null && stAfter.heartbeatAt !== st.heartbeatAt) {
-        return judgeLiveness(after, this.probe, Date.now());
+        // 心跳在探测期间变过 → 旧组合作废，按新 load 重判
+        const rejudged: Liveness = judgeLiveness(after, this.probe, Date.now());
+        this.noteTransition(rejudged, stAfter);
+        return rejudged;
       }
     }
-    return judgeLiveness(load, this.probe, Date.now());
+    return judged;
+  }
+
+  /**
+   * 记录判活跃变。只在 state 变化时写一条，并区分「谁说的」：
+   *   · 用户动作（activate/stop）由那两个方法自己记，这里不重复；
+   *   · 这里的都是主模块从心跳/探测推出来的，所以 by=BY_HOST 且 inferred=true。
+   * 另外单看点心跳回退：它会真实发生（重装主包、worker 覆盖安装），
+   * 而症状是「时间怎么跳回去了」，没有记录就无法解释。
+   */
+  private noteTransition(lv: Liveness, st: BackgroundStatus | null): void {
+    const hb: number = st !== null ? st.heartbeatAt : 0;
+    const port: number = st !== null ? st.port : 0;
+    const stt: string = st !== null ? st.state : '';
+    // 心跳回退：只在新值确实更早、且两边都有效时才记，避免重启后首次读取误报
+    if (hb > 0 && this.lastHeartbeatAt > 0 && hb < this.lastHeartbeatAt
+      && this.lastHeartbeatAt - hb > 3000) {
+      this.hist.record(EV_STATUS_REWOUND, BY_SYSTEM,
+        '心跳时间从 ' + this.lastHeartbeatAt + ' 回退到 ' + hb
+          + '（重装、覆盖安装或另一实例写入都会这样）', false, port, stt, hb);
+    }
+    if (hb > 0) {
+      this.lastHeartbeatAt = hb;
+    }
+    if (lv.state === this.lastLiveState) {
+      return;
+    }
+    const prev: string = this.lastLiveState;
+    this.lastLiveState = lv.state;
+    if (prev.length === 0) {
+      // 第一次观察不算跃变，否则每次打开界面都记一条，噪音太大
+      return;
+    }
+    let kind: string = '';
+    if (lv.state === LIVE_FROZEN) {
+      kind = EV_FROZEN_SUSPECT;
+    } else if (lv.state === LIVE_HEARTBEAT_STALE) {
+      kind = EV_HEARTBEAT_STALE;
+    } else if (lv.state === LIVE_EXPIRED) {
+      kind = EV_EXPIRED;
+    } else if (lv.state === LIVE_BROKEN) {
+      kind = EV_STATUS_CORRUPTED;
+    } else if (lv.state === LIVE_FRESH && prev !== LIVE_FRESH) {
+      kind = EV_RECOVERED;
+    }
+    if (kind.length === 0) {
+      return;
+    }
+    this.hist.record(kind, BY_HOST,
+      (prev.length > 0 ? (prev + ' → ' + lv.state) : lv.state)
+        + (lv.detail.length > 0 ? ('：' + lv.detail) : ''),
+      true, port, stt, hb);
+  }
+
+  /** 最近事件，供界面展示。读不出来时返回空数组，由 loadIssue 说明原因 */
+  recentEvents(n: number = 12): BgEvent[] {
+    return this.hist.recent(n);
+  }
+
+  /** 历史文件本身的问题（坏行数/读不出来），空串表示正常 */
+  historyIssue(): string {
+    return this.hist.loadIssue();
   }
 
   /** 最近一次探测快照（供界面展示「刚才探过什么」） */
@@ -391,8 +494,10 @@ export class BackgroundHost {
         to.connected = p.connected;
         to.at = Date.now();
         to.costMs = to.at - t0;
+        // 措辞收窄：close() 是异步的，这里只保证「已发起关闭」，
+        // 不能宣称「已关闭」—— 原生层何时真正释放 fd 需要真机确认。
         to.detail = '探测总超时（' + PROBE_TOTAL_MS + ' ms）：连接已' +
-          (p.connected ? '建立' : '未建立') + '，已主动关闭连接，未能得出结论';
+          (p.connected ? '建立' : '未建立') + '，已发起关闭，未能得出结论';
         resolve(to);
       }, PROBE_TOTAL_MS);
     });
@@ -559,6 +664,11 @@ export class BackgroundHost {
       result.scheduled = true;
     }
     onProgress(pickProgress('done', 100, '已调度，界面即将关闭'));
+    // 用户动作单独记：by=BY_USER 且 inferred=false —— 这是当事人自报，不是推断
+    this.hist.record(EV_ACTIVATED, BY_USER,
+      '用户点「激活后台」' + (result.installed ? '（含安装工作模块）' : '（模块已就绪，直接调度）')
+        + '，会话 ' + (seconds === 0 ? '不限时' : (seconds + ' 秒')),
+      false, 0, '', 0);
     return result;
   }
 
@@ -579,6 +689,9 @@ export class BackgroundHost {
     } catch (e) {
     }
     removeQuietly(this.stopPath());
+    // 「点了停止」这件事一定留痕：即使上面 force-stop 兜底失败，
+    // 也能从历史里看出「是谁停的、什么时候停的」，而不是只剩一个空白状态。
+    this.hist.record(EV_STOPPED, BY_USER, '用户点「停止」后台托管', false, 0, '', 0);
   }
 
   /** 透传安装器诊断：bm dump 的原始概览，用于判断「识别不到」的真因 */
@@ -615,7 +728,50 @@ export class BackgroundHost {
    *
    * 最后一行 `aa test` 才是真正的后台体：拉起 entry_test 里的无界面 worker。
    */
+  /**
+   * [SP-FIX-AASTART] 用正式模块的 Ability 拉起 worker（当前默认路径）。
+   *
+   * ── 为什么从 `aa test` 换成 `aa start` ─────────────────────────────
+   * 旧路径把 worker 放在 entry@ohosTest（测试模块）里，只能用 `aa test` 拉起。
+   * 而测试模块**不随 .app 分发**，于是只能运行时 `bm install` 侧载，
+   * 侧载又撞上 profile 分发类型校验（app_gallery 只许应用市场安装 → 9568322），
+   * 从市场装的版本永远激活不了后台。
+   *
+   * 新路径：worker 是正式 feature 模块 entry_worker，随应用市场安装，
+   * 用 `aa start` 拉起它那个无窗口 UIAbility。
+   *   · 不需要 uitest start-daemon（存活优先级改由 dataTransfer 长时任务提供）
+   *   · 不需要 wait / pidof / uid 探测（那些都是为了让 uitest daemon 拿到 pid）
+   *   · 不需要 bm install（模块已随包安装）
+   * 命令因此短了一个数量级，出问题的环节也少了。
+   *
+   * 顺序仍然保留 GRACE：主界面先自己 terminateSelf 释放端口，再拉起 worker，
+   * 否则新 worker 会和还没退干净的主应用抢同一个监听端口。
+   */
   static launchCommand(bundle: string, seconds: number): string {
+    const GRACE: number = 4;
+    // seconds 参数保留在签名里是为了不改调用方；正式模块用长时任务维持，
+    // 不做「限时会话」，worker 侧固定读 0（不限时）。
+    const inner: string =
+      'echo SP_CHILD_READY; sleep ' + GRACE + '; ' +
+      'aa force-stop ' + bundle + '; echo SP_OLD_STOPPED; ' +
+      'sleep 1; ' +
+      'aa start -b ' + bundle + ' -a ' + BUNDLED_ABILITY + ' -m ' + BUNDLED_MODULE + '; ' +
+      'echo SP_STARTED; ' +
+      'echo SP_COMMAND_FINISHED';
+    return "/bin/nohup /bin/setsid /bin/sh -c '" + inner + "' </dev/null >" + WORKER_LOG +
+      ' 2>&1 & echo SP_SCHEDULED';
+  }
+
+  /**
+   * 旧的 `aa test` 启动实现（entry@ohosTest 测试模块）。
+   *
+   * [SP-FIX-AASTART] 保留但**不再默认调用**。留着的原因：
+   *   · 万一真机上 `aa start` 拉起无窗口 UIAbility 有意外（比如系统拒绝
+   *     给无窗口 Ability 长时任务），改一个常量就能退回旧路径，不用改代码逻辑；
+   *   * 等新路径在真机上稳定跑过若干天，再删掉这段。
+   * 切换方法：把 USE_BUNDLED_WORKER 改成 false。
+   */
+  static launchCommandLegacy(bundle: string, seconds: number): string {
     // ── 退出方式：自己退，不靠被杀 ────────────────────────────────────
     // 以前是 `sleep 2; aa force-stop <bundle>` —— 用强杀来结束自己，代价是：
     //   · 多任务里留下一个已死应用的空白卡片；
@@ -673,6 +829,11 @@ export class BackgroundHost {
       'echo SP_COMMAND_FINISHED';
     return "/bin/nohup /bin/setsid /bin/sh -c '" + inner + "' </dev/null >" + WORKER_LOG +
       ' 2>&1 & echo SP_SCHEDULED';
+  }
+
+  /** 当前该走哪条路径。真机验证通过后可以删掉旧路径，这个常量也就没用了 */
+  static useBundled(): boolean {
+    return USE_BUNDLED_WORKER;
   }
 
   private ownBundle(): string {

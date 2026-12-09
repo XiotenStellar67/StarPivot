@@ -436,7 +436,7 @@ export class ApiServer {
         clearTimeout(idleTimer);
         // [SP-FIX-LEAK-V3] 超限回包前先摘监听器，避免关闭时残留引用
         try { client.off('message'); } catch (e) { }
-        this.reply(client, 413, '{"ok":false,"error":"request too large"}');
+        this.reply(client, 413, '{"ok":false,"code":413,"error":"request too large"}');
         return;
       }
       if (bufLen + chunk.length > buf.length) {
@@ -630,16 +630,30 @@ export class ApiServer {
         // [SP-FIX-HTTP-CODE] 状态码必须与 body 里的 code 一致。
         // 旧实现漏了 "code":502 这一档：截屏失败时 body 是 {"ok":false,"code":502,...}
         // 但回给客户端的是 HTTP 200 —— 调用方 curl 拿到的就是 200，等于把失败伪装成成功。
-        const code: number = payload.indexOf('"code":401') >= 0 ? 401
-          : (payload.indexOf('"code":400') >= 0 ? 400
-            : (payload.indexOf('"code":504') >= 0 ? 504
-              : (payload.indexOf('"code":503') >= 0 ? 503
-                : (payload.indexOf('"code":502') >= 0 ? 502 : 200))));
+        // [SP-FIX-CODE-ANCHOR] 只认 body **开头**那一段，不做全文搜索。
+        //
+        // 旧实现用 payload.indexOf('"code":401') 之类的全文查找决定状态码，
+        // 有两个真实误判：
+        //   ① 任何业务字符串里出现 '"code":400' 都会被当成 400 ——
+        //      错误体里拼设备回显是既有做法（WorkerInstaller 里就拼），
+        //      设备回显里带这五个字符完全可能；
+        //   ② 未列出的码一律 200 —— 409/422 这类「状态冲突/数据问题」
+        //      恰恰最需要区分，却根本走不到。
+        // 现在只在 body 以规范的失败体开头时解析，其余一律 200；
+        // 解析不出合法码时给 500 而不是 200（失败不能伪装成成功）。
+        let code: number = 200;
+        if (payload.length >= 20 && payload.indexOf('{"ok":false,"code":') === 0) {
+          const n: number = Number.parseInt(payload.substring(19, 22), 10);
+          code = Number.isFinite(n) ? n : 500;
+        }
         this.reply(client, code, payload);
       } catch (e) {
         clearTimeout(timer);
         this.logger('路由异常: ' + JSON.stringify(e));
-        this.reply(client, 500, '{"ok":false,"error":"internal error"}');
+        // 格式与其他失败体统一（带 code + stage），这样「哪个端点炸的」在日志里能看出来
+        this.reply(client, 500,
+          '{"ok":false,"code":500,"stage":"route","error":"internal error","path":'
+            + JSON.stringify(path) + '}');
       } finally {
         this.inFlight--;
         this.pending--;
@@ -747,11 +761,11 @@ export class ApiServer {
     }
     if (path === '/v1/shell') {
       if (!this.shellOn) {
-        return '{"ok":false,"error":"shell 端点未开启：请在 App 的「中枢」页打开「/v1/shell」"}';
+        return '{"ok":false,"code":403,"error":"shell 端点未开启：请在 App 的「中枢」页打开「/v1/shell」"}';
       }
       const cmd: string = req.cmd === undefined ? '' : req.cmd;
       if (cmd.length === 0) {
-        return '{"ok":false,"error":"缺少 cmd"}';
+        return '{"ok":false,"code":400,"error":"缺少 cmd"}';
       }
       // 审计：谁在什么时候执行了什么，只记前 120 字符，避免日志被长命令撑爆
       this.logger('shell 调用: ' + cmd.substring(0, 120));
@@ -788,7 +802,7 @@ export class ApiServer {
     if (path === '/v1/screen/text') {
       const t: string = req.text === undefined ? '' : req.text;
       if (t.length === 0) {
-        return '{"ok":false,"error":"缺少 text"}';
+        return '{"ok":false,"code":400,"error":"缺少 text"}';
       }
       const r: ExecResult = await Gateway.inputText(t);
       return this.execJson(r);
@@ -885,7 +899,7 @@ export class ApiServer {
     if (path === '/v1/app/detail') {
       const b: string = req.bundle === undefined ? '' : req.bundle;
       if (b.length === 0) {
-        return '{"ok":false,"error":"缺少 bundle"}';
+        return '{"ok":false,"code":400,"error":"缺少 bundle"}';
       }
       const r: ExecResult = await Gateway.appDetail(b);
       if (r.code !== 0) {
@@ -897,7 +911,7 @@ export class ApiServer {
     if (path === '/v1/app/install') {
       const p: string = req.path === undefined ? '' : req.path;
       if (p.length === 0) {
-        return '{"ok":false,"error":"缺少 path（设备上已签名 HAP 的路径）"}';
+        return '{"ok":false,"code":400,"error":"缺少 path（设备上已签名 HAP 的路径）"}';
       }
       const r: ExecResult = await Gateway.install(p, req.replace === true);
       return this.execJson(r);
@@ -905,7 +919,7 @@ export class ApiServer {
     if (path === '/v1/app/stop') {
       const b: string = req.bundle === undefined ? '' : req.bundle;
       if (b.length === 0) {
-        return '{"ok":false,"error":"缺少 bundle"}';
+        return '{"ok":false,"code":400,"error":"缺少 bundle"}';
       }
       const r: ExecResult = await Gateway.forceStop(b);
       return this.execJson(r);
@@ -929,7 +943,7 @@ export class ApiServer {
     if (path === '/v1/app/clean') {
       const b: string = req.bundle === undefined ? '' : req.bundle;
       if (b.length === 0) {
-        return '{"ok":false,"error":"缺少 bundle"}';
+        return '{"ok":false,"code":400,"error":"缺少 bundle"}';
       }
       const m: string = req.mode === undefined ? 'cache' : req.mode;
       const r: ExecResult = await Gateway.cleanBundle(b, m);
@@ -959,7 +973,7 @@ export class ApiServer {
       const bodyPin: string = req.pin === undefined ? '' : req.pin;
       const pin: string = bodyPin.length > 0 ? bodyPin : Gateway.localPin();
       if (pin.length === 0) {
-        return '{"ok":false,"error":"未提供 PIN：请在 body 传 pin，或先在 App 的「中枢」页保存解锁 PIN"}';
+        return '{"ok":false,"code":400,"error":"未提供 PIN：请在 body 传 pin，或先在 App 的「中枢」页保存解锁 PIN"}';
       }
       const delay: number = req.delay === undefined ? 800 : req.delay;
       const gap: number = req.gap === undefined ? 300 : req.gap;
@@ -1009,7 +1023,7 @@ export class ApiServer {
     if (path === '/v1/app/patch') {
       const b: string = req.bundle === undefined ? '' : req.bundle;
       if (b.length === 0) {
-        return '{"ok":false,"error":"缺少 bundle"}';
+        return '{"ok":false,"code":400,"error":"缺少 bundle"}';
       }
       const r: ExecResult = await Gateway.quickFix(b);
       return this.execJson(r);
@@ -1017,7 +1031,7 @@ export class ApiServer {
     if (path === '/v1/net/http') {
       const u: string = req.url === undefined ? '' : req.url;
       if (u.length === 0) {
-        return '{"ok":false,"error":"缺少 url"}';
+        return '{"ok":false,"code":400,"error":"缺少 url"}';
       }
       const r: ExecResult = await Gateway.httpFetch(u);
       return this.execJson(r);
@@ -1033,12 +1047,12 @@ export class ApiServer {
     if (path === '/v1/process/detail') {
       const pid: number = req.pid === undefined ? 0 : req.pid;
       if (pid <= 0) {
-        return '{"ok":false,"error":"缺少 pid"}';
+        return '{"ok":false,"code":400,"error":"缺少 pid"}';
       }
       const r: ExecResult = await Gateway.procDetail(pid);
       return this.execJson(r);
     }
-    return '{"ok":false,"error":"unknown endpoint"}';
+    return '{"ok":false,"code":404,"error":"unknown endpoint"}';
   }
 
   /** netstat -an 的行式输出 → 结构化套接字列表 */

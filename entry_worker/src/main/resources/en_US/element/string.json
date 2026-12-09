@@ -1,0 +1,24 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "StarPivot HDC capability gateway"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "Wrap HDC shell capabilities into local APIs for other apps"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "StarPivot"
+    },
+    {
+      "name": "worker_desc",
+      "value": "StarPivot background worker: hosts the local HTTP gateway in a dedicated process"
+    },
+    {
+      "name": "worker_label",
+      "value": "StarPivot Worker"
+    }
+  ]
+}

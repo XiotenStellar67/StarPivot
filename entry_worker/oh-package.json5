@@ -1,0 +1,9 @@
+{
+  "name": "entry_worker",
+  "version": "1.0.0",
+  "description": "StarPivot 后台托管工作模块（随包分发，不再运行时侧载）",
+  "main": "",
+  "author": "",
+  "license": "",
+  "dependencies": {}
+}

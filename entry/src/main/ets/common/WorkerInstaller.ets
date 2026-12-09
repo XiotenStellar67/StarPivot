@@ -7,7 +7,7 @@ import {
   InstallPlan, InstallReject, InstallTarget, REJECT_PATH_INVALID, REJECT_TRUST_ROOT, WorkerProfileFacts,
   classifyReject, looksFailed, looksInstalled, planInstall, rejectMessage, scanProfile
 } from './InstallVerdict';
-import { RECEIPT_FILE, WORKER_MODULE, WORKER_RAW_HAP, WORKER_RAW_JSON, writeTextAtomic } from './BackgroundSpec';
+import {BUNDLED_MODULE, USE_BUNDLED_WORKER,  RECEIPT_FILE, WORKER_MODULE, WORKER_RAW_HAP, WORKER_RAW_JSON, writeTextAtomic } from './BackgroundSpec';
 
 /**
  * WorkerInstaller —— 把内嵌在 rawfile 里的工作模块装到本机。
@@ -350,6 +350,34 @@ export class WorkerInstaller {
   }
 
   /**
+   * 确认随包分发的 worker 模块是否已在系统里。
+   *
+   * 只查 `bm dump`，不传输、不安装。查不到时返回 false 由调用方报错，
+   * **不尝试补救安装** —— 随包模块装不上说明安装包本身有问题，
+   * 这时强行 bm install 只会把「包不完整」伪装成「安装失败」，掩盖真因。
+   */
+  private async ensureBundledPresent(emit: (p: InstallProgress) => void): Promise<boolean> {
+    const bundle: string = this.ownBundle();
+    emit(pick('check', 55, '确认随包模块在册'));
+    const r: ExecResult = await Gateway.execMarked(
+      'bm dump -n ' + bundle + ' 2>&1', 20000);
+    const out: string = r.out + (r.err !== undefined ? r.err : '');
+    if (out.indexOf(BUNDLED_MODULE) >= 0) {
+      console.info('[SP-INSTALL] 随包模块 ' + BUNDLED_MODULE + ' 已在册');
+      return true;
+    }
+    // -m 精确查作为兜底（个别固件全量 dump 输出过大被截断）
+    const one: ExecResult = await Gateway.execMarked(
+      'bm dump -n ' + bundle + ' -m ' + BUNDLED_MODULE + ' 2>&1', 15000);
+    const oneOut: string = one.out + (one.err !== undefined ? one.err : '');
+    const found: boolean = oneOut.indexOf(BUNDLED_MODULE) >= 0;
+    if (!found) {
+      console.warn('[SP-INSTALL] 随包模块不在册，dump 输出：' + out.substring(0, 200));
+    }
+    return found;
+  }
+
+  /**
    * 确保设备上装着与本包一致的工作模块。
    * @returns true = 这次真的传输并安装过；false = 命中回执，直接跳过
    */
@@ -365,6 +393,25 @@ export class WorkerInstaller {
       }
       onProgress(p);
     };
+
+    // [SP-FIX-BUNDLED-FASTPATH] 随包分发的模块不需要安装，一步都不做。
+    //
+    // 走这条路径时 worker 是正式 feature 模块，由应用市场在装主包时一并装上，
+    // 所以在系统里**一定已经在册**。这里只需要确认一下它真的在（防止极端情况下
+    // 市场只装了主 HAP），然后直接返回 —— 不传输、不 bm install、不校验哈希。
+    //
+    // 这也正是「市场版也能用后台托管」的关键：整条失败的侧载链路被绕过去了。
+    if (USE_BUNDLED_WORKER) {
+      emit(pick('check', 50, '随包模块，无需安装'));
+      const present: boolean = await this.ensureBundledPresent(emit);
+      if (!present) {
+        throw new Error('随包工作模块 ' + BUNDLED_MODULE + ' 不在系统里：'
+          + '这通常意味着安装包不完整（只装了主 HAP 而没装 worker HAP）。'
+          + '请从应用市场重新安装，或用 hdc install 装完整的 .app / 两个 HAP。');
+      }
+      emit(pick('done', 100, '随包模块已就绪'));
+      return false;
+    }
 
     const m: WorkerManifest = await this.manifest();
     emit(pick('check', 4, '探测网关通道'));
@@ -571,6 +618,10 @@ export class WorkerInstaller {
       first = await runInstall('chmod 644 ' + target + '; ');
       insOut = first.out;
       chanErr = first.code === 0 ? '' : (first.err.length > 0 ? first.err : '（无错误详情，exit ' + first.code + '）');
+      // [SP-FIX-DELIVERED-CHMOD] chmod 这一路也必须记进送达历史。
+      // 漏了它会让 delivered 少一项，于是「前 2 次送达、最后 1 次中断」
+      // 会被错说成「前 1 次送达、最后 2 次中断」—— 归因正好反了。
+      delivered.push(first.code === 0);
       verdict = classifyReject(insOut);
     }
     // 重试链的判据只看「有没有明确成功回显」；失败迹象留到重试全部结束再取一次
@@ -635,6 +686,19 @@ export class WorkerInstaller {
       }
       if (verdict.classified && verdict.terminal) {
         throw new Error(rejectMessage(verdict, facts, tgt, target, attempts));
+      }
+      if (okEcho2) {
+        // [SP-FIX-ECHO-VS-DUMP] 回显说成功、系统却没登记 —— 这是一类独立故障，
+        // 不能说成「没有返回任何可判读内容」（那句话暗示回显是空的，与实际相反）。
+        throw new Error('bm install 返回了成功回显，但系统未登记 ' + WORKER_MODULE
+          + ' v' + m.versionCode + '：回执与系统状态不一致'
+          + '\n· 做了什么：把 ' + m.sha256.substring(0, 12) + '（' + m.size + ' B）传到 ' + target
+          + '，执行 bm install 共 ' + attempts + ' 次（送达 '
+          + delivered.filter((ok: boolean) => ok).length + ' 次），随后 bm dump 查不到目标模块'
+          + '\n· 为什么不行：命令回显与系统登记矛盾，可能装到了别的 userId、'
+          + '被系统随即回滚，或 dump 命令本身没读到（通道问题）'
+          + '\n· 该怎么办：点「诊断」手工执行 bm dump -n ' + tgt.bundle
+          + ' 看 entry_test 是否在册；若在册但 versionCode 不符，说明装的是旧模块');
       }
       if (!badEcho2) {
         // 通道正常、回显里既没有成功也没有明确失败、系统也查不到

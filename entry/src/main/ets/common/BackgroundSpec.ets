@@ -57,6 +57,27 @@ export class ApiConfig {
 
 /** 心跳间隔 */
 export const HEARTBEAT_MS: number = 2000;
+
+// ── 随包分发的 worker（正式 feature 模块）─────────────────────────────
+//
+// [SP-FIX-BUNDLED] 旧的 worker 放在 entry@ohosTest（测试模块）里，
+// 测试模块不随 .app 分发 → 只能运行时 bm install 侧载 → 撞 profile
+// 分发类型校验（app_gallery 只许应用市场安装）→ 市场版永远激活不了后台。
+// 现在 worker 是正式模块 entry_worker，随应用市场一起安装。
+//
+// 常量放在这里（而不是 BackgroundHost 里）是为了让 WorkerInstaller 也能引用，
+// 又不会形成 WorkerInstaller → BackgroundHost 的循环依赖。
+/** 正式 worker 模块名 */
+export const BUNDLED_MODULE: string = 'entry_worker';
+/** 正式 worker 的入口 Ability 名 */
+export const BUNDLED_ABILITY: string = 'WorkerAbility';
+/**
+ * 走哪条路径：
+ *   true  —— 随包分发的正式模块（默认，市场版可用）
+ *   false —— entry@ohosTest 测试模块（旧路径，仅自签包可用）
+ * 真机验证新路径稳定后，可以删掉旧路径，这个开关也就没用了。
+ */
+export const USE_BUNDLED_WORKER: boolean = true;
 /** 超过这个时间没有心跳就判离线（心跳间隔的 3 倍） */
 export const ONLINE_WINDOW_MS: number = 6000;
 /** aa test 允许的最长会话秒数，0 表示不限时 */
@@ -122,6 +143,17 @@ export function writeTextAtomic(path: string, text: string): void {
   const f: fs.File = fs.openSync(path + '.tmp', fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
   try {
     fs.writeSync(f.fd, text);
+    // [SP-FIX-FSYNC] rename 只保证「读者看不到半截」，不保证「内容已经落盘」。
+    //
+    // 原来少了这一步，于是进程被强杀 / 掉电时可能出现：rename 已提交、
+    // 而 .tmp 的内容还停在页缓存里 → 正式文件是 0 字节或旧内容。
+    // 星枢的后台恰好就是「随时可能被系统连锅端」的场景（LIVE_FROZEN、
+    // aa force-stop 都是日常），这不是理论风险。
+    // fsyncSync 在 @ohos.file.fs 里 @since 9，可用。
+    //
+    // 目录项的 fsync（Node 那边 rename 之后还要 fsync(dir)）在 ArkTS 里
+    // 没有对目录 fd 的保证，这里不做；只加文件 fsync 已经消掉最大的一档风险。
+    fs.fsyncSync(f.fd);
   } finally {
     fs.closeSync(f);
   }

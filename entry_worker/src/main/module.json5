@@ -1,0 +1,46 @@
+{
+  "module": {
+    "name": "entry_worker",
+    "type": "feature",
+    "description": "$string:module_desc",
+    "deviceTypes": [
+      "phone",
+      "tablet",
+      "2in1"
+    ],
+    "deliveryWithInstall": true,
+    "installationFree": false,
+    // 独立进程：主应用被划掉/回收时，worker 进程不受影响，网关端口不断。
+    // 与旧的 entry_test 写法一致，但这是**正式模块**，不是测试模块。
+    "process": ":worker",
+    "requestPermissions": [
+      {
+        "name": "ohos.permission.INTERNET"
+      },
+      {
+        // 长时任务的必备权限（normal 级，系统直接授予）。
+        // 这是本模块能脱离 uitest 会话独立存活的关键：
+        // 自己申请 dataTransfer 长时任务，不再依赖 Driver.create()。
+        "name": "ohos.permission.KEEP_BACKGROUND_RUNNING"
+      }
+    ],
+    "abilities": [
+      {
+        "name": "WorkerAbility",
+        "srcEntry": "./ets/workerability/WorkerAbility.ets",
+        "description": "$string:worker_desc",
+        "icon": "$media:appicon_pivot",
+        "label": "$string:worker_label",
+        // 不导出：只允许本应用（及 shell 的 aa start）拉起，不对第三方开放
+        "exported": false,
+        "startWindowIcon": "$media:appicon_pivot",
+        "startWindowBackground": "$color:start_window_background",
+        // 无 UI：不在任务栈里显示卡片，但仍是合法 UIAbility，
+        // 因而可以用 `aa start` 拉起（`aa test` 只对测试模块有效）
+        "backgroundModes": [
+          "dataTransfer"
+        ]
+      }
+    ]
+  }
+}

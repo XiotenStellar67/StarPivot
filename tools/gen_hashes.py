@@ -28,14 +28,24 @@ def sha256_of(path):
     return h.hexdigest()
 
 
-def worker_facts(hap_path):
-    with zipfile.ZipFile(hap_path) as z:
+def worker_facts_bytes(hap_bytes):
+    """从 HAP 字节直接解析（.app 内层 HAP 用它，避免落盘）"""
+    with zipfile.ZipFile(io.BytesIO(hap_bytes)) as z:
         wb = z.read("resources/rawfile/starpivot-worker.hap")
         mj = json.loads(z.read("resources/rawfile/starpivot-worker.json").decode("utf-8"))
     # [SP-FIX-TRISTATE] 三态，不要把「没读到」和「读到空值」都写成 ""。
     # 前者说明锚点/窗口可能失效（需要人看），后者是 profile 真的没声明该字段
     # （某些 debug profile 就是不带 app-distribution-type）。两者混在一起，
     # 清单就失去了「这次解析到底成功没有」的信息。
+    return _facts_of(wb, mj)
+
+
+def worker_facts(hap_path):
+    with open(hap_path, "rb") as f:
+        return worker_facts_bytes(f.read())
+
+
+def _facts_of(wb, mj):
     at = wb.find(b'{"version-name"')
     anchor_found = at >= 0
     win = wb[at:at + 8192].decode("utf-8", "ignore") if anchor_found else ""
@@ -62,21 +72,19 @@ for kind, fn in FILES.items():
     if kind in ("release", "debug"):
         rec["embeddedWorker"] = worker_facts(p)
     elif kind == "app":
-        # .app 里同样有一份 entry-default.hap（内嵌 worker），一并记录，
-        # 否则「市场包里的 worker 是不是 release/app_gallery」这件事无从核对
+        # [SP-FIX-HASH-INMEM] 直接用内存字节解析内层 HAP，不再写临时文件。
+        #
+        # 原实现 `"_inner_".join("")` 的结果是**空字符串**，
+        # 于是 tmp_inner = release/entry-default.hap —— 直接落在发布目录里，
+        # 可能覆盖同名文件，随后 finally 又把它删掉。写文件还在 try 之外，
+        # 磁盘满时会留下半个文件，remove 失败还被吞掉。
+        # 改成 io.BytesIO 完全不碰磁盘。
         with zipfile.ZipFile(p) as za:
-            inner = [n for n in za.namelist() if n.endswith(".hap")]
-            if inner:
-                tmp_inner = os.path.join(REL_DIR, "_inner_".join("") + inner[0])
-                io.open(tmp_inner, "wb").write(za.read(inner[0]))
-                try:
-                    rec["embeddedWorker"] = worker_facts(tmp_inner)
-                    rec["innerHap"] = inner[0]
-                finally:
-                    try:
-                        os.remove(tmp_inner)
-                    except Exception:
-                        pass
+            inner_names = [n for n in za.namelist() if n.endswith(".hap")]
+            if inner_names:
+                inner_bytes = za.read(inner_names[0])
+                rec["embeddedWorker"] = worker_facts_bytes(inner_bytes)
+                rec["innerHap"] = inner_names[0]
     out["artifacts"][kind] = rec
     print("%-32s %9d B  sha256=%s" % (fn, rec["bytes"], rec["sha256"][:16]))
     if "embeddedWorker" in rec:

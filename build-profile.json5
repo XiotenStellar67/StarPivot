@@ -30,6 +30,29 @@
           ]
         }
       ]
+    },
+    {
+      // [SP-FIX-BUNDLED-WORKER] 正式 feature 模块，随 .app 一起由应用市场安装。
+      //
+      // 这是「后台托管能不能用」的分水岭：
+      //   · 以前 worker 在 entry@ohosTest（测试模块）里，测试模块不能随 .app 分发，
+      //     所以只能运行时 bm install 侧载；而侧载撞 profile 分发类型校验
+      //     （app_gallery 只许应用市场安装 → 9568322），
+      //     从市场装的版本永远装不上。
+      //   · 现在它是正式模块，应用市场安装主包时一并安装，
+      //     不再需要 bm install，也就绕开了那个死结。
+      //
+      // 注意：entry@ohosTest 仍然保留（旧路径），在切换期作为回退。
+      "name": "entry_worker",
+      "srcPath": "./entry_worker",
+      "targets": [
+        {
+          "name": "default",
+          "applyToProducts": [
+            "default"
+          ]
+        }
+      ]
     }
   ]
 }

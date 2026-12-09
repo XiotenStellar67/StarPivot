@@ -13,6 +13,7 @@ import { Gateway } from '../common/Gateway';
 import { LocalHdc } from '../common/LocalHdc';
 import { BackgroundHost } from '../common/BackgroundHost';
 import { BackgroundStatus, isOnline, Liveness, StatusLoad } from '../common/BackgroundSpec';
+import { BgEvent, byLabel, HistoryLoad, kindLabel, SHOW_HISTORY } from '../common/BackgroundHistory';
 import { InstallProgress, WorkerManifest } from '../common/WorkerInstaller';
 import { display, window } from '@kit.ArkUI';
 
@@ -304,6 +305,12 @@ struct Index {
   @State bgLiveDetail: string = '';
   @State bgSuspectedFreeze: boolean = false;
   @State bgStatusIssue: string = '';
+  /** 最近后台事件（有界：最多 SHOW_HISTORY 条）。判活算得细但会被下次覆盖，这里是它的存档 */
+  @State bgEvents: BgEvent[] = [];
+  /** 历史文件本身的问题（坏行数/读不出来）。空串表示正常 */
+  @State bgHistoryIssue: string = '';
+  /** 事件区是否展开：默认收起，避免卡片太长 */
+  @State bgEventsOpen: boolean = false;
   /** 判活结果的代次：异步落地时比对，旧结果一律丢弃（见 refreshBackground 的注释） */
   private bgLiveSeq: number = 0;
   @State apiPort: string = '18790';
@@ -724,9 +731,28 @@ struct Index {
       if (seq !== this.bgLiveSeq || this.disposed) {
         return;
       }
+      // [SP-FIX-SAME-GEN] 状态卡与徽章必须同代落地。
+      //
+      // 探测是 async 的：等待期间 worker 可能又写了一次心跳，
+      // 此时 liveness() 内部会按**新** load 重判，而上面那句
+      // `this.bgStatus = BackgroundHost.viewOf(load)` 用的还是**旧** load。
+      // 于是会出现一轮「状态卡显示无心跳 + 徽章显示在线」的自相矛盾，
+      // 下一轮轮询才收敛 —— 用户偶尔看到互相打架的两处字，很难相信哪个是真的。
+      //
+      // 修法：落地时用 lastStatusLoad() 再同步一次。它**不额外读盘** ——
+      // liveness 内部若重读过，它返回的就是那份新的；没重读就是本函数开头那份。
+      const sync: StatusLoad = host.lastStatusLoad();
+      this.bgStatus = BackgroundHost.viewOf(sync);
+      this.bgOnline = isOnline(this.bgStatus);
+      this.bgStatusIssue = sync.ok() ? '' : sync.detail;
       this.bgLiveLabel = lv.label();
       this.bgLiveDetail = lv.detail;
       this.bgSuspectedFreeze = lv.suspectedFreeze;
+      // 判活落地后顺手取最近事件：它由 noteTransition 写入，
+      // 与本次判活同源，所以放这里能保证「事件」和「当前状态」是同一时刻的。
+      // recent() 是纯读文件 + 排序，最多 120 行，代价远小于一次截屏。
+      this.bgEvents = host.recentEvents(SHOW_HISTORY);
+      this.bgHistoryIssue = host.historyIssue();
     }).catch((e: Error) => {
       if (seq !== this.bgLiveSeq || this.disposed) {
         return;
@@ -734,6 +760,16 @@ struct Index {
       // 判活本身出错不该盖住界面：保持上一次结论，只记原因
       this.bgLiveDetail = '判活异常：' + e.message;
     });
+  }
+
+  /** 事件时间显示成 HH:mm:ss（24 小时制，补零） */
+  private eventClock(ms: number): string {
+    if (!(ms > 0)) {
+      return '--:--:--';
+    }
+    const d: Date = new Date(ms);
+    const p2 = (n: number): string => (n < 10 ? ('0' + n) : ('' + n));
+    return p2(d.getHours()) + ':' + p2(d.getMinutes()) + ':' + p2(d.getSeconds());
   }
 
   private loadBgManifest(): void {
@@ -3454,6 +3490,57 @@ private async doBgInstall(): Promise<void> {
           } else if (this.bgMsg.length > 0) {
             this.Out(this.bgMsg, this.bgMsg.indexOf('失败') >= 0 ? this.th.delTx : this.th.muted)
           }
+
+          Divider().color(this.th.glassEdge)
+
+          // ── 最近事件（有界历史）──────────────────────────────────
+          // 判活每 1.5 秒算一次、每次都被下一次覆盖，用户来问「刚才怎么断了」时
+          // 现场早没了。这一小块是那件事唯一的存档。
+          // 默认收起：它属于排查信息，不该在正常使用时占满卡片。
+          Column({ space: 6 }) {
+            Row({ space: 8 }) {
+              Text('最近事件')
+                .fontSize(this.sz(13)).fontColor(this.th.text).fontWeight(FontWeight.Medium)
+              if (this.bgEvents.length > 0) {
+                Text('' + this.bgEvents.length)
+                  .fontSize(this.sz(10)).fontColor(this.th.muted)
+                  .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                  .borderRadius(8).backgroundColor(this.th.glassCard2)
+              }
+              Blank()
+              Text(this.bgEventsOpen ? '收起' : '展开')
+                .fontSize(this.sz(11)).fontColor(this.th.accent)
+            }
+            .width('100%')
+            .onClick(() => { this.bgEventsOpen = !this.bgEventsOpen; })
+
+            if (this.bgHistoryIssue.length > 0) {
+              // 历史文件本身坏了要说出来，不能当「没有事件」
+              Text(this.bgHistoryIssue)
+                .fontSize(this.sz(11)).fontColor(this.th.delTx).width('100%')
+            }
+            if (this.bgEventsOpen) {
+              if (this.bgEvents.length === 0) {
+                Text(this.bgHistoryIssue.length > 0 ? '—' : '还没有事件记录')
+                  .fontSize(this.sz(11)).fontColor(this.th.muted).width('100%')
+              } else {
+                ForEach(this.bgEvents, (ev: BgEvent) => {
+                  Row({ space: 6 }) {
+                    Text(this.eventClock(ev.at))
+                      .fontSize(this.sz(10)).fontColor(this.th.muted).fontFamily('monospace')
+                    Text(kindLabel(ev.kind))
+                      .fontSize(this.sz(11))
+                      .fontColor(ev.kind === 'frozen-suspect' || ev.kind === 'install-failed'
+                        || ev.kind === 'status-corrupted' ? this.th.delTx : this.th.text)
+                    Text(byLabel(ev.by, ev.inferred))
+                      .fontSize(this.sz(10)).fontColor(this.th.muted)
+                  }
+                  .width('100%')
+                }, (ev: BgEvent) => '' + ev.at + ev.kind)
+              }
+            }
+          }
+          .width('100%').alignItems(HorizontalAlign.Start)
 
           Divider().color(this.th.glassEdge)
 
