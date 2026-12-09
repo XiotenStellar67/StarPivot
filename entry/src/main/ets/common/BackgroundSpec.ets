@@ -236,8 +236,19 @@ export function parseStatusRaw(raw: string): StatusLoad {
 //   broken    —— 状态读不出来（判不出，不是「没运行」）
 //   never     —— 从来没有心跳文件
 
-/** 探测结果的保鲜期：超过这个时间就不再拿它下结论 */
-export const PROBE_FRESH_MS: number = 9000;
+/**
+ * 探测结果的保鲜期：超过这个时间就不再拿它下结论。
+ *
+ * [SP-FIX-PROBE-FRESH] 这里原本是 9000，比 PROBE_MIN_GAP_MS（5000）还长 ——
+ * 意思是「一次探测的结论可以被复用 9 秒，而下次探测最快 5 秒后才会发起」。
+ * 结果是：中间那 4 秒里，如果进程状态已经变了（刚被冻结 / 刚解冻 / 刚退出），
+ * UI 仍在拿旧结论说话。判活这种东西，宁可能多探一次，也不能用过期结论。
+ *
+ * 现在 4000 < 5000：结论一定在下次探测之前失效，绝不跨越一个节流窗口。
+ * 另外 judgeLiveness / BackgroundHost 还会在**心跳值变化时**立即作废旧快照
+ * （见 probe.heartbeatAt），所以「状态变了但快照没变」也不会被复用。
+ */
+export const PROBE_FRESH_MS: number = 4000;
 /** 两次探测的最小间隔：界面 1.5 秒刷一次，这里硬限到 5 秒一次 */
 export const PROBE_MIN_GAP_MS: number = 5000;
 /** 单次探测的连接/读取上限：本机回环，1.5 秒还不回就是真不回 */
@@ -263,6 +274,15 @@ export class ProbeSnapshot {
   at: number = 0;
   /** 探测耗时 */
   costMs: number = 0;
+  /**
+   * [SP-FIX-PROBE-IDENTITY] 发起这次探测时，心跳文件里的 heartbeatAt 是多少。
+   *
+   * 用途：快照是有身份的，不能只看「多久以前」。如果心跳在这之后更新过
+   * （heartbeatAt 变了），说明 worker 又活了一次，旧快照描述的已经是另一个状态，
+   * 再拿它的 connected/ok 下结论就是拿旧证据判新事实。
+   * judgeLiveness 里用 `probe.heartbeatAt === st.heartbeatAt` 作废这种快照。
+   */
+  heartbeatAt: number = 0;
   /**
    * TCP 三次握手是否成功。这一位是「冻结」和「没了」的分水岭：
    * 进程被冻结时监听 socket 还挂在核里，握手照旧成功，只是没人回 HTTP；
@@ -352,8 +372,10 @@ export function judgeLiveness(load: StatusLoad, probe: ProbeSnapshot,
     return l;
   }
   const st: BackgroundStatus = load.status;
+  // [SP-FIX-PROBE-IDENTITY] 快照既要「新鲜」，也要「对上当前这个心跳」。
+  // 只看时间会让一次探测结果跨越心跳更新继续生效 —— 那已经是另一个状态了。
   l.probeFresh = probe.done && probe.at > 0 && (now - probe.at) >= 0 &&
-    (now - probe.at) <= PROBE_FRESH_MS;
+    (now - probe.at) <= PROBE_FRESH_MS && probe.heartbeatAt === st.heartbeatAt;
   if (st.heartbeatAt <= 0) {
     l.state = LIVE_NEVER;
     l.detail = '状态文件里没有心跳时间（进程可能刚写了一次初始状态就被收走）';
@@ -444,7 +466,10 @@ export function shouldProbe(st: BackgroundStatus | null, probe: ProbeSnapshot,
   if (now - lastStartAt < PROBE_MIN_GAP_MS) {
     return false;
   }
-  if (probe.done && (now - probe.at) >= 0 && (now - probe.at) <= PROBE_FRESH_MS) {
+  // 快照新鲜、且对应的就是当前这个心跳 → 不必再探。
+  // 心跳变了（worker 又写了一次）则必须重探：旧快照描述的是上一个状态。
+  if (probe.done && (now - probe.at) >= 0 && (now - probe.at) <= PROBE_FRESH_MS
+    && probe.heartbeatAt === st.heartbeatAt) {
     return false;
   }
   return true;

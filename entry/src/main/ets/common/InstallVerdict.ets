@@ -196,17 +196,28 @@ export function classifyReject(out: string): InstallReject {
   }
   const m: RegExpMatchArray | null = r.raw.match(CODE_RE);
   r.code = m === null ? '' : m[1];
+  // [SP-FIX-CLASSIFY-TWOPASS] 两遍匹配，不是一遍混合判断。
+  //
+  // 旧写法把「带码的规则」和「无码的规则」放在同一个循环里，靠 `if (rule.code.length > 0)
+  // { ...continue }` 分流 —— 而规则表里五条规则的 code 全部非空，于是那条
+  // `if (rule.text.test(...))` 永远轮不到执行，是彻底的死代码。
+  // 后果：只要设备回显里没有 9568xxx（例如某些固件只打一句
+  // "not trusted app source" 或 "fail to verify pkcs7 file"），就一律落进
+  // classified=false 的「未识别」，明明规则表里写了文本特征却用不上。
+  //
+  // 现在：第一遍只按码精确匹配；一个都没中再走第二遍按文本特征兜底。
+  // 顺序保证「有码时以码为准」，文本只是没有码时的退路。
   for (let i = 0; i < INSTALL_REJECT_RULES.length; i++) {
     const rule: RejectRule = INSTALL_REJECT_RULES[i];
-    if (rule.code.length > 0) {
-      if (r.code === rule.code) {
-        applyRule(r, rule);
-        return r;
-      }
-      continue;
-    }
-    if (rule.text.test(r.raw)) {
+    if (rule.code.length > 0 && r.code === rule.code) {
       applyRule(r, rule);
+      return r;
+    }
+  }
+  for (let j = 0; j < INSTALL_REJECT_RULES.length; j++) {
+    const byText: RejectRule = INSTALL_REJECT_RULES[j];
+    if (byText.text.test(r.raw)) {
+      applyRule(r, byText);
       return r;
     }
   }
@@ -224,8 +235,17 @@ export function classifyReject(out: string): InstallReject {
 export class WorkerProfileFacts {
   /** 内嵌字节里有没有 profile 段 */
   found: boolean = false;
-  /** 'release' / 'debug' / 'mixed' / ''（判不出）。判据是两张证书的存在性，不是猜 type 字段 */
+  /**
+   * 'release' / 'debug' / ''（判不出）。
+   * 通常是 profile 自己声明的 type；抓不到时才退回「证书存在性」推断，见 kindFrom。
+   * 刻意不产生 'mixed'：schema 允许两张证书同时出现，那种情况判不出类型，
+   * 而下游决策只对「确定 release」做拦截，判不出就放行 —— 保守方向是别误杀。
+   */
   kind: string = '';
+  /** kind 的来源：profile.type / cert / cert-ambiguous / none —— 排障时要能说清算出来的还是猜的 */
+  kindFrom: string = '';
+  /** 是否锚到了 profile JSON 的起点（"version-name"）。false 表示字段读自近似窗口 */
+  anchored: boolean = false;
   /** app_gallery / os_integration / enterprise / none / ''（判不出） */
   distributionType: string = '';
   /** device-ids 的条目数，-1 = 没读到 */
@@ -242,7 +262,8 @@ export class WorkerProfileFacts {
     const k: string = this.kind.length > 0 ? this.kind : '?';
     const d: string = this.distributionType.length > 0 ? this.distributionType : '未声明';
     const ids: string = this.deviceIdCount < 0 ? '?' : (String(this.deviceIdCount) + ' 条');
-    return 'type=' + k + ' · app-distribution-type=' + d + ' · device-ids=' + ids
+    return 'type=' + k + (this.kindFrom.length > 0 ? '(' + this.kindFrom + ')' : '')
+      + ' · app-distribution-type=' + d + ' · device-ids=' + ids
       + (this.bundleName.length > 0 ? (' · bundle=' + this.bundleName) : '');
   }
 }
@@ -256,6 +277,10 @@ const K_DEV_CERT: string = '"development-certificate"';
 const K_DIST_CERT: string = '"distribution-certificate"';
 const K_BUNDLE: string = '"bundle-name"';
 const K_DEVICE_IDS: string = '"device-ids"';
+/** profile JSON 的起点。用它当锚点，避免抓到 module.json 里的 "type":"feature" */
+const K_PROFILE_HEAD: string = '{"version-name"';
+/** 窗口内第一个 "type" —— 只有锚到 profile 起点后才可信 */
+const K_TYPE: string = '"type"';
 
 /** 取键名附近的一段可打印文本：profile JSON 在 HAP 里是明文，不需要解 zip */
 const PROFILE_WINDOW: number = 8192;
@@ -393,21 +418,50 @@ export function scanProfile(hap: Uint8Array): WorkerProfileFacts {
     return f;
   }
   f.found = true;
-  // 以「发行证书 / 开发证书」的存在性判 type：这两个键名在同一份 profile 里互斥，
-  // 比抓顶层 "type":"release" 稳（后者会被 nested 的同名字段带偏）。
-  const hasDev: boolean = atDev >= 0;
-  const hasDist: boolean = atDistCert >= 0;
-  if (hasDist && !hasDev) {
-    f.kind = 'release';
-  } else if (hasDev && !hasDist) {
-    f.kind = 'debug';
-  } else if (hasDev && hasDist) {
-    f.kind = 'mixed';
+
+  // [SP-FIX-PROFILE-ANCHOR] 先定位 profile 的**起点**，再在窗口里读字段。
+  //
+  // 为什么必须这样做：profile JSON 是追加在 HAP 尾部的签名块里的明文，但它前后
+  // 还夹着 module.json / pack.info 等同样含 "type" / "bundle-name" 的 JSON。
+  // 实测：在内嵌 HAP 里直接搜第一个 `"type"` 命中的是 **module.json 的 "feature"**，
+  // 不是 profile 的 "release"/"debug" —— 所以「解析顶层 type」不能盲目搜。
+  //
+  // profile JSON 以 `{"version-name"` 开头（本机两份真实 profile 都是），
+  // 用它当锚点，往后 PROFILE_WINDOW 字节内同时能拿到 type / app-distribution-type /
+  // bundle-name / device-ids / 两张证书键名。锚不到时才退回「按证书存在性推断」。
+  const atProfile: number = findAscii(hap, K_PROFILE_HEAD);
+  let win: string = '';
+  if (atProfile >= 0) {
+    win = windowText(hap, atProfile, PROFILE_WINDOW);
+    f.anchored = true;
   } else {
-    f.kind = '';
+    const anchor: number = atDist >= 0 ? atDist : (atDev >= 0 ? atDev : atDistCert);
+    win = windowText(hap, anchor, PROFILE_WINDOW);
+    f.anchored = false;
   }
-  const anchor: number = atDist >= 0 ? atDist : (atDev >= 0 ? atDev : atDistCert);
-  const win: string = windowText(hap, anchor, PROFILE_WINDOW);
+
+  // profile 自己的 type：锚到起点后这个值是准的（窗口内第一个 "type" 就是 profile 的）
+  const declared: string = stringValueAfter(win, K_TYPE).trim().toLowerCase();
+  if (declared === 'debug' || declared === 'release') {
+    f.kind = declared;
+    f.kindFrom = 'profile.type';
+  } else {
+    // 退回证书存在性推断。注意：schema 允许两张证书同时出现，
+    // 真实包里通常互斥，但一旦同时出现就判不出 —— 保持 '' 比硬猜 'mixed' 安全，
+    // 因为下面的决策只对「确定 release」做拦截。
+    const hasDev: boolean = win.indexOf(K_DEV_CERT) >= 0;
+    const hasDist: boolean = win.indexOf(K_DIST_CERT) >= 0;
+    if (hasDist && !hasDev) {
+      f.kind = 'release';
+      f.kindFrom = 'cert';
+    } else if (hasDev && !hasDist) {
+      f.kind = 'debug';
+      f.kindFrom = 'cert';
+    } else {
+      f.kind = '';
+      f.kindFrom = hasDev && hasDist ? 'cert-ambiguous' : 'none';
+    }
+  }
   f.distributionType = stringValueAfter(win, K_APP_DIST).trim();
   f.bundleName = stringValueAfter(win, K_BUNDLE).trim();
   f.deviceIdCount = arrayCountAfter(win, K_DEVICE_IDS);
@@ -474,12 +528,28 @@ export function planInstall(facts: WorkerProfileFacts, target: string, t: Instal
   //     debug-info，-d 会让 bms 按 debug 规则去要那个字段，反而把自己搞失败。
   //
   // 所以正确的组合只有一个：debug → 带 -d；其余 → 裸装。不是"先裸装再试 -d"。
+  //
+  // [需真机复核] 有外部意见指出 `bm install -d` 在部分文档里是「允许降级安装」而非
+  // 「按 debug 规则验签」。本仓 1.2.7 的实测记录是「debug profile 不传 -d 报 9568257，
+  // 传 -d 才过」——两者不冲突（降级安装同样只对 debug 包有意义），但语义表述存疑。
+  // 因此这里**保留** -d 的既有行为（改了没有别处可依据），但把它收缩到「确定 debug」，
+  // 判不出类型时不传 —— 宁可让 debug 用户报一次可读错误，也不要对 release 包乱加参数。
   const debugSign: boolean = facts.found && facts.kind === 'debug';
   plan.command = 'bm install -p ' + target + (debugSign ? ' -d' : '');
-  if (facts.found && facts.distributionType === DIST_APP_GALLERY) {
+  // [SP-FIX-APPGALLERY-NARROW] 拦截条件必须同时满足「确定 release」+「app_gallery」。
+  //
+  // 旧写法只看 distributionType === 'app_gallery' 就拦。这会把
+  // 「debug profile 但带 app_gallery」也一起拦掉 —— 而 type 与 app-distribution-type
+  // 在 profile schema 里是两个独立维度，debug 包也可能声明 app_gallery。
+  // 那种包是可以侧载安装的（debug profile 自带 device-ids），提前拦就是误杀。
+  //
+  // 所以：type 必须是确定的 'release'。判不出（kind=''）一律放行去试，
+  // 让 bm install 自己给回执码，再由规则表归因 —— 不猜。
+  const definitelyRelease: boolean = facts.found && facts.kind === 'release';
+  if (definitelyRelease && facts.distributionType === DIST_APP_GALLERY) {
     plan.allow = false;
     plan.retryOnPathError = false;
-    plan.reason = 'profile 是 app_gallery（应用市场分发）→ 侧载通道必拒，不试降级';
+    plan.reason = 'release 签名 + app_gallery 分发 → 侧载通道必拒，不试降级';
     plan.reject = '工作模块安装未执行（前置判据拦下）。'
       + '\n· 做了什么：读内嵌 HAP 的签名 profile —— ' + facts.summary()
       + '；包 ' + t.bundle + ' / 模块 ' + t.moduleName + ' / versionCode ' + t.versionCode

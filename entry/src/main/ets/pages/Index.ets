@@ -304,6 +304,8 @@ struct Index {
   @State bgLiveDetail: string = '';
   @State bgSuspectedFreeze: boolean = false;
   @State bgStatusIssue: string = '';
+  /** 判活结果的代次：异步落地时比对，旧结果一律丢弃（见 refreshBackground 的注释） */
+  private bgLiveSeq: number = 0;
   @State apiPort: string = '18790';
   @State editApiPort: string = '18790';
   /** 手填 hdcd 端口，0 = 自动探测 */
@@ -702,11 +704,25 @@ struct Index {
     // 读盘状态先行落地：状态文件坏了要让用户看见，而不是伪装成「离线」
     const load: StatusLoad = host.lastStatusLoad();
     this.bgStatusIssue = load.ok() ? '' : load.detail;
+    // [SP-FIX-LIVENESS-RACE] 结果必须带代次，防止旧结果覆盖新结果。
+    //
+    // liveness() 是 async，这里 fire-and-forget。虽然 BackgroundHost 里有 probeInFlight
+    // 挡住并发发起，但**挡不住结果乱序返回**：第一次调用（探测超时 1.5 秒）可能比
+    // 第二次调用（复用快照，立刻返回）还晚落地，于是 UI 上「最新状态」被旧结论盖掉。
+    // 症状是徽章文案偶发跳回上一秒的值，很难复现更难排查。
+    // 解法：每次发起递增 umer，落地时代次已变就整条丢弃。
+    const seq: number = ++this.bgLiveSeq;
     host.liveness().then((lv: Liveness) => {
+      if (seq !== this.bgLiveSeq || this.disposed) {
+        return;
+      }
       this.bgLiveLabel = lv.label();
       this.bgLiveDetail = lv.detail;
       this.bgSuspectedFreeze = lv.suspectedFreeze;
     }).catch((e: Error) => {
+      if (seq !== this.bgLiveSeq || this.disposed) {
+        return;
+      }
       // 判活本身出错不该盖住界面：保持上一次结论，只记原因
       this.bgLiveDetail = '判活异常：' + e.message;
     });

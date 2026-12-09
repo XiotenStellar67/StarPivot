@@ -194,12 +194,15 @@ export class BackgroundHost {
       this.probeStartAt = now;
       this.probeInFlight = true;
       try {
-        this.probe = await BackgroundHost.pingPort(st !== null ? st.port : 0);
+        // 把当前心跳值一起带进去：快照要能自证「我是对哪个心跳探的」
+        this.probe = await BackgroundHost.pingPort(
+          st !== null ? st.port : 0, st !== null ? st.heartbeatAt : 0);
       } catch (e) {
         const fail: ProbeSnapshot = new ProbeSnapshot();
         fail.done = true;
         fail.port = st !== null ? st.port : 0;
         fail.at = Date.now();
+        fail.heartbeatAt = st !== null ? st.heartbeatAt : 0;
         fail.detail = '探测异常：' + (e as Error).message;
         this.probe = fail;
       } finally {
@@ -220,11 +223,14 @@ export class BackgroundHost {
    * 为什么分两个：进程被冻结时监听 socket 仍在内核里（握手成功），但事件循环停了
    * （HTTP 不回）；进程真没了则握手被拒。只记一个 ok 会把这两种状态混成一样。
    */
-  private static async pingPort(port: number): Promise<ProbeSnapshot> {
+  private static async pingPort(port: number, heartbeatAt: number = 0): Promise<ProbeSnapshot> {
     const p: ProbeSnapshot = new ProbeSnapshot();
     p.done = true;
     p.port = port;
     p.at = Date.now();
+    // [SP-FIX-PROBE-IDENTITY] 记下这次探测面对的是哪一个心跳。
+    // 心跳之后又更新过 → 这张快照作废（judgeLiveness / shouldProbe 都按它判）。
+    p.heartbeatAt = heartbeatAt;
     const t0: number = Date.now();
     if (!(port > 0) || port > 65535) {
       p.detail = '端口不合法：' + port;
