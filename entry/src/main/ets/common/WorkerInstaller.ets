@@ -3,6 +3,10 @@ import { util } from '@kit.ArkTS';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { Gateway } from './Gateway';
 import { ExecResult } from './Broker';
+import {
+  InstallPlan, InstallReject, InstallTarget, REJECT_PATH_INVALID, WorkerProfileFacts,
+  classifyReject, looksFailed, looksInstalled, planInstall, rejectMessage, scanProfile
+} from './InstallVerdict';
 import { RECEIPT_FILE, WORKER_MODULE, WORKER_RAW_HAP, WORKER_RAW_JSON, writeTextAtomic } from './BackgroundSpec';
 
 /**
@@ -76,6 +80,27 @@ export class WorkerManifest {
   versionCode: number = 0;
   sha256: string = '';
   size: number = 0;
+}
+
+/**
+ * [SP-FIX-VERMATCH-JSON] `bm dump -n <bundle>` 首行是 `appId: xxx`，之后是**合法 JSON**。
+ * 顶层 `hapModuleInfos[]` 里每个模块对象自带 `name` / `moduleName` / `versionCode`。
+ *
+ * 旧实现用正则扫 ±2500 字符窗口，实测窗口会向前吞进主包 `entry` 的 versionCode：
+ * 真机实录（20,277 B）里 `"name": "entry_test"` 在 char 16079，主包 `entry` 的
+ * versionCode 在 char 13918 —— 窗口左界 13579 < 13918，主包版本被误吞，
+ * 于是 `entry=10020101 / entry_test=10020100` 时仍返回 true，升级时永远跳过重装 worker。
+ *
+ * 现在直接解析 JSON 精准取模块自身字段；兜底也只向后扫到 `}` 结束，绝不向前回溯。
+ */
+interface BmHapModuleInfo {
+  name?: string;
+  moduleName?: string;
+  versionCode?: number;
+}
+
+interface BmBundleDump {
+  hapModuleInfos?: BmHapModuleInfo[];
 }
 
 export class InstallProgress {
@@ -158,42 +183,155 @@ export class WorkerInstaller {
     }
   }
 
-  /** 设备上是否已注册 entry_test（可选校验 versionCode） */
-  async isInstalled(versionCode: number = 0): Promise<boolean> {
-    // ── 这里曾经是本项目最致命的 bug ───────────────────────────────────
-    // 旧代码发的是： bm dump -n <bundle> -m entry_test
-    // `-m` 在多数 HarmonyOS 固件上不是合法选项 —— 命令直接非零退出，
-    // 于是 isInstalled() 永远返回 false。表现就是：worker 明明装好了、
-    // 系统里也查得到，app 却一口咬定「没有后台模块」，点了没反应。
-    //
-    // quietstart 的写法是 bm dump -n <bundle>（不带 -m），再在输出里找模块名。
-    // 这里照做，并把三种查法依次降级，任何一种命中就算装着。
+  /**
+   * 设备上是否已注册 entry_test，且版本与期望一致。
+   *
+   * ────────────────────────────────────────────────────────────────────────
+   * [SP-FIX-ISINSTALLED] 2026-12-08 实测修复，两个独立缺陷
+   * ────────────────────────────────────────────────────────────────────────
+   * 缺陷 A：用裸 exec 读 20 KB 输出，被「700 ms 空闲窗口」截断。
+   *   实测 `bm dump -n com.starpivot.hdctool.xs` 输出 20277 字节、执行 0.09 秒，
+   *   `"moduleName": "entry_test"` 在第 129 行（约第 4 KB 处之后仍继续增长）。
+   *   Gateway.exec 不传 endMark 时，LocalHdc.rawExec 靠「输出静默 700 ms」判断
+   *   命令结束 —— 大 JSON 中途只要停顿一次就提前返回半截，`entry_test` 被截在
+   *   窗口外，indexOf 返回 -1，于是界面报「设备上还没有后台模块（entry_test）」，
+   *   而同一屏上方又显示「模块 entry_test · 1739 KB」，自相矛盾。
+   *   修法：改用 Gateway.execMarked()，命令尾部带哨兵 @@SPEND@@，见到才返回，
+   *   不会截断（Gateway.bundleDump 一直就是这么写的，这里之前漏了）。
+   *
+   * 缺陷 B：versionCode 参数从头到尾没被使用。
+   *   签名有 versionCode，函数体里零引用 —— 只要系统里存在任意版本的 entry_test
+   *   就判定「已就绪」，永不重装。实测后果：AGC 包内嵌 worker 是
+   *   1.2.7.26 / 10020096，主模块是 1.2.7.28 / 10020098，版本不一致却判 true，
+   *   坏 worker 永远不会被替换。
+   *   修法：从 dump 里抠出模块自身的 versionCode 逐字比对；<=0 时保持旧语义。
+   * ────────────────────────────────────────────────────────────────────────
+   *
+   * 另：旧代码曾发 `bm dump -n <bundle> -m entry_test`，`-m` 在多数固件上不是
+   * 合法选项，命令非零退出导致恒判 false。这里保留三种查法降级，但都改用带哨兵的
+   * 通道，避免同一个截断问题在别的分支上复现。
+   */
+  async isInstalled(versionCode: number = 0, onStep?: (pct: number, detail: string) => void): Promise<boolean> {
     const bundle: string = this.ownBundle();
+    // [SP-FIX-ENSURE-BUDGET] 三路查法共享 35 秒总预算，避免串行 30+30+20=80 秒卡死在 4%
+    const deadline: number = Date.now() + 35000;
+    const budget = (cap: number): number => {
+      const left: number = deadline - Date.now();
+      return left < 4000 ? 4000 : (left < cap ? left : cap);
+    };
 
-    // ① 全量 dump（最可靠，quietstart 验证过的写法）
-    const full: ExecResult = await Gateway.exec(
-      'bm dump -n ' + bundle + ' 2>&1', 20000);
+    // ① 全量 dump（最可靠）。必须用 execMarked：输出 20 KB，裸 exec 会被截断。
+    const full: ExecResult = await Gateway.execMarked(
+      'bm dump -n ' + bundle + ' 2>&1', budget(20000));
     const fullOut: string = full.out + (full.err !== undefined ? full.err : '');
     if (fullOut.indexOf(WORKER_MODULE) >= 0) {
-      return true;
+      return WorkerInstaller.versionMatches(fullOut, versionCode);
+    }
+    if (Date.now() >= deadline) {
+      throw new Error('检查后台模块超时（网关忙或 hdcd 未就绪），请稍后或重启星枢再试');
     }
 
     // ② -m 精确查（个别固件才支持，能查到时输出更小）
-    const one: ExecResult = await Gateway.exec(
-      'bm dump -n ' + bundle + ' -m ' + WORKER_MODULE + ' 2>&1', 20000);
+    if (onStep) {
+      onStep(5, '精简查询后台模块');
+    }
+    const one: ExecResult = await Gateway.execMarked(
+      'bm dump -n ' + bundle + ' -m ' + WORKER_MODULE + ' 2>&1', budget(15000));
     const oneOut: string = one.out + (one.err !== undefined ? one.err : '');
     if (oneOut.indexOf(WORKER_MODULE) >= 0) {
-      return true;
+      return WorkerInstaller.versionMatches(oneOut, versionCode);
+    }
+    if (Date.now() >= deadline) {
+      throw new Error('检查后台模块超时（网关忙或 hdcd 未就绪），请稍后或重启星枢再试');
     }
 
-    // ③ 进程侧兜底：模块跑起来过就会留下进程/Ability 记录
-    const ps: ExecResult = await Gateway.exec(
-      'ps -ef 2>/dev/null | grep -c ' + WORKER_MODULE, 15000);
-    if (ps.code === 0 && Number(ps.out.trim()) > 0) {
-      return true;
+    // ③ 进程侧兜底：模块跑起来过就会留下进程/Ability 记录（[e] 避免 grep 自身命令行误命中）
+    //    [SP-FIX-VERMATCH-JSON] 只有在「不知道期望版本」（versionCode <= 0）时才允许这条兜底放行。
+    //    有明确期望版本时，进程存在只能证明「装过」，证明不了「版本对」——放行会让旧 worker 永远残留。
+    if (versionCode <= 0) {
+      if (onStep) {
+        onStep(6, '核对后台模块进程');
+      }
+      const ps: ExecResult = await Gateway.execMarked(
+        "ps -ef 2>/dev/null | grep -c '[e]ntry_test'", budget(10000));
+      if (ps.code === 0 && Number(ps.out.trim()) > 0) {
+        return true;
+      }
     }
 
     return false;
+  }
+
+  /**
+   * 从 bm dump 输出里比对 entry_test 模块**自身**的 versionCode。
+   *
+   * [SP-FIX-VERMATCH-JSON] 三个版本迭代的教训：
+   *   v1 扫全文「任意一处等于期望值即通过」→ 主包升级后必然命中主包字段，恒 true。
+   *   v2 锚点 ±2500 字符窗口 → 真机实录证明窗口左界会吞进主包 versionCode
+   *      （`"name": "entry_test"` 在 char 16079，主包 versionCode 在 char 13918，
+   *       16079-2500=13579 < 13918），依然恒 true。
+   *   v3（当前）直接 JSON.parse 取 hapModuleInfos 里对应模块对象自身的 versionCode。
+   *      实测 `bm dump` 首行是 `appId: ...`，从第一个 `{` 起是合法 JSON，可解析。
+   *      解析失败才退回「只向后扫到 `}`」的兜底，绝不向前回溯跨模块。
+   */
+  private static versionMatches(dump: string, expect: number): boolean {
+    if (expect <= 0) {
+      return true;
+    }
+    // ① 主路径：JSON.parse 精准定位
+    //    [SP-FIX-VER-TRAILING] `bm dump ... 2>&1` 尾部可能夹带告警文本，直接 parse 到末尾会抛错。
+    //    截到最后一个 `}` 为止，把尾部噪声剔掉。
+    const braceIdx: number = dump.indexOf('{');
+    const lastBrace: number = dump.lastIndexOf('}');
+    if (braceIdx >= 0 && lastBrace > braceIdx) {
+      try {
+        const parsed: BmBundleDump = JSON.parse(dump.substring(braceIdx, lastBrace + 1)) as BmBundleDump;
+        const mods: BmHapModuleInfo[] | undefined = parsed.hapModuleInfos;
+        if (mods !== undefined && Array.isArray(mods)) {
+          for (let i = 0; i < mods.length; i++) {
+            const hm: BmHapModuleInfo = mods[i];
+            if (hm.moduleName === WORKER_MODULE || hm.name === WORKER_MODULE) {
+              const v: number = typeof hm.versionCode === 'number' ? hm.versionCode : 0;
+              if (v !== expect) {
+                console.info('[SP-VER] 已装 worker 版本 ' + String(v) + ' != 期望 ' + String(expect));
+              }
+              return v === expect;
+            }
+          }
+          // hapModuleInfos 解析成功但没有 entry_test → 就是没装
+          console.info('[SP-VER] hapModuleInfos 中未找到 ' + WORKER_MODULE);
+          return false;
+        }
+      } catch (e) {
+        console.info('[SP-VER] bm dump 不是合法 JSON，退回文本兜底：' + (e as Error).message);
+      }
+    }
+    // ② 兜底：从锚点向后扫，遇到下一个模块起点就截断。
+    //    [SP-FIX-VER-FALLBACK] 不能用「第一个 `}`」当对象结束：真机实录里
+    //    `"name": "entry_test"` 在 char 16079，第一个 `}` 是 `"requiredDeviceFeatures": {}`
+    //    的收尾（char 16499，距锚点仅 420），而真正的 `"versionCode"` 在 char 16931（距 852）
+    //    —— 按 `}` 截断必然扫不到 versionCode，恒返回 false。
+    const anchor: string = '"name": "' + WORKER_MODULE + '"';
+    const pos: number = dump.lastIndexOf(anchor);
+    if (pos < 0) {
+      return false;
+    }
+    // 窗口给足 1500 字符，遇到下一个模块的起始键就提前截断
+    let tailEnd: number = Math.min(dump.length, pos + 1500);
+    const nextMod: number = dump.indexOf('"hapPath"', pos);
+    if (nextMod > pos && nextMod < tailEnd) {
+      tailEnd = nextMod;
+    }
+    const tail: string = dump.substring(pos, tailEnd);
+    const m: RegExpMatchArray | null = tail.match(/"versionCode"\s*:\s*(\d+)/);
+    if (m === null) {
+      return false;
+    }
+    const got: number = Number(m[1]);
+    if (got !== expect) {
+      console.info('[SP-VER] 兜底匹配：已装 worker 版本 ' + String(got) + ' != 期望 ' + String(expect));
+    }
+    return got === expect;
   }
 
   /**
@@ -229,13 +367,26 @@ export class WorkerInstaller {
     };
 
     const m: WorkerManifest = await this.manifest();
-    emit(pick('check', 4, '检查后台模块'));
+    emit(pick('check', 4, '探测网关通道'));
 
-    // ── 主路径：模块在系统里就直接用 ──────────────────────────────────
-    // 只看「bm dump 查不查得到」，不看回执哈希、不看 versionCode。
-    // 手动装的 worker 根本不会有本应用写的回执，旧逻辑因此每次都判「没装」，
-    // 然后去走那条在华为设备上注定失败的自装路径。
-    if (await this.isInstalled(m.versionCode)) {
+    // [SP-FIX-ENSURE-PROBE] 先用轻量探活确认 shell 通道畅通，避免队列已被大图堵死时在 4% 空等 80 秒
+    const probe: ExecResult = await Gateway.execMarked('echo SP_PROBE_OK', 5000);
+    if (probe.code !== 0 || probe.out.indexOf('SP_PROBE_OK') < 0) {
+      const why: string = probe.err.length > 0 ? probe.err : '无响应';
+      throw new Error('网关通道未就绪或已被大请求阻塞，请稍候或重启星枢后再试（' + why + '）');
+    }
+    emit(pick('check', 5, '检查后台模块'));
+
+    // ── 主路径：模块在系统里且版本对得上就直接用 ──────────────────────
+    // 不看回执哈希（手动装的 worker 根本不会有本应用写的回执，旧逻辑因此每次都
+    // 判「没装」，然后去走那条在华为设备上注定失败的自装路径）。
+    //
+    // [SP-FIX-ISINSTALLED] 但**要看 versionCode**：1.2.7.28 之前这里只判「存不存在」，
+    // 结果主包升级后旧 worker 永远不会被替换（实测 AGC 包内嵌 1.2.7.26 而主模块
+    // 1.2.7.28，坏 worker 一直留着）。现在版本不符会落到下面的重装分支。
+    if (await this.isInstalled(m.versionCode, (pct: number, detail: string) => {
+      emit(pick('check', pct, detail));
+    })) {
       emit(pick('done', 100, '模块已就绪，直接连接'));
       return false;
     }
@@ -278,6 +429,7 @@ export class WorkerInstaller {
     const t0: number = Date.now();
     let lastEmitAt: number = 0;
     let lastEmitIdx: number = -PROGRESS_MAX_CHUNKS;
+    let writtenBytes: number = 0;
     for (let i = 0; i < total; i++) {
       const piece: string = b64.substring(i * TRANSFER_CHUNK, Math.min((i + 1) * TRANSFER_CHUNK, b64.length));
       let cmd: string = '';
@@ -286,10 +438,28 @@ export class WorkerInstaller {
       } else {
         cmd = "printf '%s' '" + piece + "' >> " + tmp;
       }
-      const r: ExecResult = await Gateway.exec(cmd + '; echo ' + MARK_CHUNK, 20000, MARK_CHUNK);
+      let r: ExecResult = await Gateway.exec(cmd + '; echo ' + MARK_CHUNK, 20000, MARK_CHUNK);
+      // [SP-FIX-CHUNK-RETRY] 单片偶发超时/断连时做幂等重试 1 次：
+      // 第 0 片直接重覆写；>0 片先用 stat 核对设备侧实际长度，已写入则直接续传下一片，未写入再重发 >>，绝不重复追加
+      if (r.code !== 0) {
+        if (i === 0) {
+          r = await Gateway.exec(cmd + '; echo ' + MARK_CHUNK, 20000, MARK_CHUNK);
+        } else {
+          const szRes: ExecResult = await Gateway.execMarked(
+            'stat -c %s ' + tmp + ' 2>/dev/null || wc -c < ' + tmp, 5000);
+          const szMatch: RegExpMatchArray | null = szRes.out.match(/(\d+)\s*$/);
+          const curSz: number = szMatch !== null ? Number(szMatch[1]) : -1;
+          if (curSz === writtenBytes + piece.length) {
+            r.code = 0;
+          } else if (curSz === writtenBytes) {
+            r = await Gateway.exec(cmd + '; echo ' + MARK_CHUNK, 20000, MARK_CHUNK);
+          }
+        }
+      }
       if (r.code !== 0) {
         throw new Error('传输中断：' + r.err);
       }
+      writtenBytes += piece.length;
 
       const doneBytes: number = Math.min(sizeTotal, Math.round(Math.min((i + 1) * TRANSFER_CHUNK, b64.length) * 3 / 4));
       const now: number = Date.now();
@@ -333,50 +503,90 @@ export class WorkerInstaller {
         '（若反复出现，多为单条命令超过 shell 行缓冲被截断，请把 TRANSFER_CHUNK 调小）');
     }
 
-    emit(pick('install', 82, '安装模块包（bm install）'));
-    // 安装命令按「先裸装、再逐级降级」排列 —— 这个顺序是参照 quietstart 的实测结果定的：
-    //   ① bm install -p <path>                      重签成用户自己的华为签名时，这条就能过
-    //   ② bm install -p <path> -d                   未重签的社区链 debug 包
-    //   ③ chmod 644 + bm install -p <path> -d -u 100  路径不可读 / userId 相关的兜底
+    // ── 第 5 步：bm install ──────────────────────────────────────────────
+    // [SP-FIX-9568322] 这一步的决策依据从「先试三路再说」改成「先读包内 profile 再决定」。
     //
-    // 1.2.7 的教训：当时把三条路径**全部**绑死了 -d，于是社区链包怎么试都报
-    // 9568257，而真正能跑通重签包的裸命令一次都没被执行过 —— 判断错了方向，
-    // 却因为降级链里没有裸装这一路而始终看不到反证。
-    const okRe: RegExp = /install\s+bundle\s+successfully/i;
-    const badRe: RegExp = /\bfail|error|denied|not\s+allow|9568/i;
-    const attempts: string[] = [
-      'bm install -p ' + target,
-      'bm install -p ' + target + ' -d',
-      'chmod 644 ' + target + '; bm install -p ' + target + ' -d -u 100'
-    ];
-    let insOut: string = '';
-    for (let i = 0; i < attempts.length; i++) {
-      emit(pick('install', 82 + i * 3, i === 0 ? '安装工作模块' : '换参数重试（第 ' + (i + 1) + ' 路）'));
-      const attempt: ExecResult = await Gateway.exec(
-        'ls -ln ' + target + ' 2>&1; ' + attempts[i] + '; echo ' + MARK_INSTALL,
-        60000, MARK_INSTALL);
-      insOut = i === 0 ? attempt.out : insOut + ' | 第' + (i + 1) + '路：' + attempt.out;
-      if (okRe.test(attempt.out) || !badRe.test(attempt.out)) {
-        insOut = attempt.out;
-        break;
-      }
-    }
-    if (badRe.test(insOut) && !okRe.test(insOut)) {
+    // 旧实现是三条命令的降级链（裸装 / -d / chmod+-d -u 100），判定却只有一个
+    // trustRoot 布尔（/9568257|pkcs7/）。真机报的是 9568322
+    // （signature verification failed due to not trusted app source），这个布尔判不出来，
+    // 于是拼了个空串，用户只看到一段原始 dump；同时三路在 profile=app_gallery 时
+    // 输出完全相同 —— 白等 3 × 60 秒，还得不到任何新信息。
+    //
+    // 判据（为什么可以不穷举）：
+    //   ① -d   只切换 **pkcs7 校验规则**，作用域是 hdcd(root) 通道；应用内 uid 2000
+    //           另有一套判定（1.2.7 实测：三路全绑 -d，输出一字不变）。
+    //   ② -u N 只改目标 userId，不动校验路径、不动分发类型。
+    //   ③ -p   只是路径参数。
+    //   profile 的 app-distribution-type 是**包内属性**，①②③ 一个都改不了 →
+    //   app_gallery 场景下三路必然同输出，这不是运气问题，是可推导的，所以不试。
+    // 反向边界同样明确：9568269 讲的是文件本身（后缀/属主/权限），与签名无关，
+    // 是全表唯一允许「原地补权限再跑同一条命令」的原因，且只重跑一次。
+    emit(pick('install', 82, '核对包内签名 profile'));
+    const facts: WorkerProfileFacts = scanProfile(hap);
+    const tgt: InstallTarget = new InstallTarget();
+    tgt.bundle = this.ownBundle();
+    tgt.moduleName = WORKER_MODULE;
+    tgt.versionCode = m.versionCode;
+    tgt.sha256 = m.sha256;
+    tgt.size = m.size;
+    const plan: InstallPlan = planInstall(facts, target, tgt);
+    if (!plan.allow) {
+      // 写路径（安装）拒绝、辅助路径（诊断/读日志）降级：这里不做「尽力而为」的重试，
+      // 因为已知结果必然失败，重试只会制造一次虚假的「正在努力」。
       await this.sh('rm -f ' + target, 20000);
-      const trustRoot: boolean = /9568257|pkcs7|verify\s+pkcs7/i.test(insOut);
-      throw new Error('工作模块安装被拒：' + insOut.trim().slice(-400) +
-        (trustRoot
-          ? '｜本机 bms 只信任华为签名，这个包是 OpenHarmony 社区链 —— 请改用你自有证书重签的'
-            + '安装包（tools/resign-hap.py 或小白调试助手），主包与工作模块要同一套签名'
-          : ''));
+      emit(pick('install', 82, '已拦下：' + plan.reason));
+      throw new Error(plan.reject);
+    }
+    emit(pick('install', 84, '安装工作模块 · ' + plan.reason));
+    // ls -ln 与安装同一条命令发出：失败时属主/权限/后缀的证据就在回显里，不用再补一次往返。
+    const runInstall = async (prefix: string): Promise<ExecResult> => {
+      return await Gateway.exec(
+        'ls -ln ' + target + ' 2>&1; ' + prefix + plan.command + '; echo ' + MARK_INSTALL,
+        60000, MARK_INSTALL);
+    };
+    let attempts: number = 1;
+    let insOut: string = (await runInstall('')).out;
+    let verdict: InstallReject = classifyReject(insOut);
+    // 唯一的重试方向：路径类拒绝（9568269）。签名类、分发类型类一律不重试。
+    if (plan.retryOnPathError && verdict.kind === REJECT_PATH_INVALID && !looksInstalled(insOut)) {
+      emit(pick('install', 89, '9568269 属文件权限/后缀问题 → 补 chmod 644 后原地重跑同一条命令'));
+      attempts = 2;
+      insOut = (await runInstall('chmod 644 ' + target + '; ')).out;
+      verdict = classifyReject(insOut);
+    }
+    // [SP-FIX-ECHO-LIE] 回显只用来分类失败原因，不用来宣布失败。
+    //
+    // 这里曾经只要 `badEcho && !okEcho` 就直接抛错，把下面那道 isInstalled()
+    // 复核挡在门外 —— 而复核本来是新逻辑里最可靠的一环（bm dump 查 entry_test +
+    // versionCode）。成功回显文案不是稳定契约：`install bundle successfully.` /
+    // 不带句号 / 混在告警后面，只要 OK_RE 没命中就会被判失败，
+    // 结果是「装成功却报失败」，还白删了一次码好的文件。
+    //
+    // 现在的顺序：回显可疑 → 先问系统（bm dump）→ 系统说装上了就继续走成功路径。
+    const okEcho: boolean = looksInstalled(insOut);
+    const badEcho: boolean = looksFailed(insOut);
+    let installedNow: boolean = okEcho;
+    if (!okEcho && badEcho) {
+      emit(pick('verify', 92, '回显可疑，先向系统核实是否已装上'));
+      installedNow = await this.isInstalled(m.versionCode);
+      if (installedNow) {
+        console.info('[SP-INSTALL] 回显报失败但 bm dump 查到了 '
+          + WORKER_MODULE + ' v' + m.versionCode + '：以系统为准，继续走成功路径');
+      } else {
+        await this.sh('rm -f ' + target, 20000);
+        throw new Error(rejectMessage(verdict, facts, tgt, target, attempts));
+      }
     }
 
     // 安装后必须再确认一次：bm install 的退出码不可信，只有 bm dump 查到
     // entry_test 且 versionCode 对得上，才算真的装上了。这一步不省。
-    emit(pick('verify', 94, '确认模块已注册'));
-    if (!await this.isInstalled(m.versionCode)) {
-      await this.sh('rm -f ' + target, 20000);
-      throw new Error('安装命令已执行，但没查到 ' + WORKER_MODULE + '；请确认调试签名与设备授权');
+    // 上面已经确认过的话这里跳过，避免同一份 20 KB 的 dump 连查两遍。
+    if (!installedNow) {
+      emit(pick('verify', 94, '确认模块已注册'));
+      if (!await this.isInstalled(m.versionCode)) {
+        await this.sh('rm -f ' + target, 20000);
+        throw new Error('安装命令已执行，但没查到 ' + WORKER_MODULE + '；请确认调试签名与设备授权');
+      }
     }
 
     // 临时文件即用即删。这一步没有折进上一条 bm dump：isInstalled 的返回语义就是

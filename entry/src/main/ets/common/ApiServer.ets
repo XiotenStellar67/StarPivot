@@ -12,8 +12,7 @@ import { Gateway } from './Gateway';
  * 头部 X-StarPivot-Token 必须与 App 内展示的令牌一致。
  */
 
-interface ReqBody {
-  cmd?: string;
+interface ReqBody {  cmd?: string;
   path?: string;
   content?: string;
   bundle?: string;
@@ -40,6 +39,23 @@ interface ReqBody {
   off?: boolean;
   id?: string;
   url?: string;
+  /** [DSH-UNLOCK-PIN] 解锁 PIN，可不传（回落本机保存值） */
+  pin?: string;
+}
+
+/**
+ * [SP-FIX-SRV-CLOSE] TCPSocketServer.close() 在 API 20+ 才出现，
+ * 而工程的 compatibleSdkVersion 是 12，直接写 old.close() 会编译不过。
+ * 这里用结构类型取它：运行时存在就调用，不存在就走 catch，两条路都不崩。
+ */
+interface SrvClosable {
+  close?: () => Promise<void>;
+}
+
+/** [SP-FIX-START-LOCK] 避免额外 import BusinessError，按结构取 code/message */
+interface ErrLike {
+  code?: number;
+  message?: string;
 }
 
 export class ApiServer {
@@ -61,13 +77,43 @@ export class ApiServer {
   private srv: socket.TCPSocketServer | null = null;
   private token: string = '';
   private port: number = 0;
+  private readonly textEncoder: util.TextEncoder = new util.TextEncoder();
   private logger: (msg: string) => void = (msg: string) => {
   };
   /** 请求串行队列，保证同一时刻只跑一条命令 */
   private queue: Promise<void> = Promise.resolve();
+  /** [SP-FIX-BOUNDED-QUEUE] 排队 + 在途请求计数，防止雪崩堆积 */
+  private pending: number = 0;
   isRunning: boolean = false;
+  /**
+   * [SP-FIX-START-LOCK] 用 Promise 串行锁替代 boolean 重入闸。
+   *
+   * 旧实现 `if (this.starting) { return; }` 是**静默假成功**：并发进来的第二个调用
+   * 直接 return，调用方以为网关起来了（于是把 apiOn 置 true），实际根本没监听。
+   * 现在复用在途任务，调用方拿到的是真实的成功/失败结果。
+   */
+  private startingTask: Promise<void> | null = null;
+  private closingTask: Promise<void> | null = null;
+  /** 最近一次启动失败的端口与时刻，用于冷却期拦截连环重试 */
+  private lastFailPort: number = 0;
+  private lastFailAt: number = 0;
+  private lastFailMsg: string = '';
+  /** 本进程刚刚关闭过的端口与时刻：据此判断 EADDRINUSE 是「自己还没放干净」还是「被别人占着」 */
+  private lastStoppedPort: number = 0;
+  private lastStoppedAt: number = 0;
+  /**
+   * [SP-FIX-STOP-EPOCH] 停止代际。
+   * startInternal() 在 listen() 重试循环里时 this.srv 还是 null，此时并发 stop() 会直接
+   * `if (old === null) return` 放过去 —— 结果 stop() 说"停了"，startInternal 随后绑上端口，
+   * 进程里留了个孤儿监听（退出/交接后台时抢占 18790）。
+   * 用单调递增的 epoch：stop() 一进来就 ++，startInternal 记下自己开工时的值，
+   * 绑成功后校验，不一致就立刻 close 并抛错。
+   */
+  private stopEpoch: number = 0;
   /** 已服务的请求数（含失败），后台页与心跳用它报「这次会话干了多少活」 */
   served: number = 0;
+  /** [SP-FIX-KA-ISOLATE] 当前在途（已进入队列开始执行）的请求数，供热点保活判断能否安全 ping */
+  inFlight: number = 0;
   /** /v1/shell 开关，默认关：这条端点等于把 shell 借给任何拿到令牌的本机应用 */
   private shellOn: boolean = false;
   /** 监听地址开关，默认关（仅 127.0.0.1）；打开后监听 0.0.0.0 供容器/局域网访问 */
@@ -121,14 +167,65 @@ export class ApiServer {
     try {
       return bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT).versionName;
     } catch (e) {
-      return '1.2.1';
+      return '1.2.7.31';
     }
   }
 
   async start(port: number, token: string, listenAll?: boolean): Promise<void> {
-    if (this.isRunning) {
+    // [SP-FIX-EPOCH-V2] 入口即采代际。
+    // 若在等待在途任务期间外部调了 stop()，本次调用必须一并中止 ——
+    // 旧实现 catch 吞掉「已中止」后继续发起新 startInternal，等于把刚停掉的网关复活。
+    const callEpoch: number = this.stopEpoch;
+    if (this.isRunning && this.port === port && this.token === token
+      && (listenAll === undefined || this.listenAll === listenAll)) {
       return;
     }
+    // [SP-FIX-EPOCH-V2] while 而非 if：3 路以上并发也能全部排队
+    while (this.startingTask !== null) {
+      this.logger('网关正在启动中，等待在途任务完成');
+      try {
+        await this.startingTask;
+      } catch (e) {
+        // 在途任务失败不影响我们自己的尝试，但**必须**复查代际
+      }
+      if (this.stopEpoch !== callEpoch) {
+        throw new Error('网关启动过程中收到停止请求，已中止');
+      }
+      if (this.isRunning && this.port === port && this.token === token
+        && (listenAll === undefined || this.listenAll === listenAll)) {
+        return;
+      }
+      if (this.isRunning) {
+        this.logger('在途启动任务的参数与本次不同，重新启动');
+      }
+    }
+    if (this.lastFailPort === port && Date.now() - this.lastFailAt < 4000) {
+      throw new Error('端口 ' + port + ' 刚刚启动失败，4 秒内不重复尝试'
+        + '（' + this.lastFailMsg + '）');
+    }
+    const task: Promise<void> = this.startInternal(port, token, listenAll, callEpoch);
+    this.startingTask = task;
+    try {
+      await task;
+    } finally {
+      if (this.startingTask === task) {
+        this.startingTask = null;
+      }
+    }
+  }
+
+  /**
+   * [SP-FIX-EPOCH-V2] myEpoch 由调用方传入（入口即采），不再在这里 `await stop()` 之后取。
+   *
+   * 旧实现的致命顺序：
+   *   hadOwnSrv = ...        ← 算早了，closingTask 在途时 srv 已 null 且 lastStoppedAt 未更新
+   *   await this.stop();     ← 这期间可能又来一次 stop()
+   *   myEpoch = stopEpoch;   ← 采晚了，把那次 stop() 的信号吞掉
+   * 现在：先 closeServer()（不递增代际、不反向等 startingTask，杜绝环等），
+   * 再判代际，最后才算 hadOwnSrv。
+   */
+  private async startInternal(port: number, token: string,
+                              listenAll: boolean | undefined, myEpoch: number): Promise<void> {
     if (listenAll !== undefined) {
       this.listenAll = listenAll;
     } else if (this.ctx !== null) {
@@ -139,51 +236,154 @@ export class ApiServer {
       }
     }
     const bindAddr: string = this.listenAll ? '0.0.0.0' : '127.0.0.1';
-    const s: socket.TCPSocketServer = socket.constructTCPSocketServerInstance();
-    // ── 必须重试 ──────────────────────────────────────────────────────
-    // 后台模块是被 force-stop 主界面之后才起来的，主界面原来那个监听 socket
-    // 刚随进程消失，端口往往还处在释放过程中。一次 listen 失败就放弃的话，
-    // 表现就是「worker 明明起来了、心跳也在写，接口却连不上」。
-    // 这里给 12 秒窗口（500ms × 24），足够覆盖端口释放。
-    let lastErr: Error | null = null;
-    let bound: boolean = false;
-    for (let i = 0; i < 24; i++) {
+    const hadLiveSamePort: boolean = this.srv !== null && this.port === port;
+    await this.closeServer();
+    if (this.stopEpoch !== myEpoch) {
+      throw new Error('网关启动过程中收到停止请求，已中止');
+    }
+    // [SP-FIX-EPOCH-V2] hadOwnSrv 必须在 closeServer() 完成之后算：
+    // 此时 lastStoppedAt 已经刷新，能正确识别「本进程刚放掉的端口」。
+    const hadOwnSrv: boolean = hadLiveSamePort
+      || (this.lastStoppedPort === port && Date.now() - this.lastStoppedAt < 2000);
+
+    let boundSrv: socket.TCPSocketServer | null = null;
+    let lastErrMsg: string = '未知原因';
+    const maxInUseRetries: number = hadOwnSrv ? 3 : 0;
+    for (let i = 0; i < 8; i++) {
+      if (this.stopEpoch !== myEpoch) {
+        throw new Error('网关启动过程中收到停止请求，已中止');
+      }
+      // [SP-FIX-START-LOCK] 每次失败都 close() 并**重建实例**：
+      // SDK 明确 bind 失败后同一实例状态不确定，原地重试 listen 不可靠。
+      const s: socket.TCPSocketServer = socket.constructTCPSocketServerInstance();
       try {
         await s.listen({ address: bindAddr, port: port });
-        bound = true;
+        boundSrv = s;
         break;
       } catch (e) {
-        lastErr = e as Error;
-        this.logger('端口 ' + port + ' 暂不可用（第 ' + (i + 1) + ' 次）：'
-          + (lastErr.message !== undefined ? lastErr.message : String(lastErr)));
-        await new Promise<void>((resolve: () => void) => { setTimeout(resolve, 500); });
+        try {
+          const sc0: SrvClosable = s as SrvClosable;
+          if (sc0.close !== undefined) {
+            await sc0.close();
+          }
+        } catch (ce) {
+        }
+        if (this.stopEpoch !== myEpoch) {
+          throw new Error('网关启动过程中收到停止请求，已中止');
+        }
+        const errObj: ErrLike = e as ErrLike;
+        const errCode: number = errObj !== null && typeof errObj.code === 'number' ? errObj.code : 0;
+        const msg0: string = errObj !== null && errObj.message !== undefined
+          ? errObj.message : String(e);
+        lastErrMsg = errCode !== 0 ? (String(errCode) + ' ' + msg0) : msg0;
+        this.logger('端口 ' + port + ' 暂不可用（第 ' + (i + 1) + ' 次）：' + lastErrMsg);
+        // [SP-FIX-START-LOCK] 判定要同时看数值码和文本：EADDRINUSE 的数值码是 2303198，
+        // 但某些固件只回文本，两种都判才不会白转 8 轮。
+        const isInUse: boolean = errCode === 2303198
+          || msg0.toLowerCase().indexOf('in use') >= 0
+          || msg0.indexOf('被占用') >= 0;
+        if (isInUse && i >= maxInUseRetries) {
+          break;
+        }
+        await new Promise<void>((resolve: () => void) => { setTimeout(resolve, 250); });
       }
     }
-    if (!bound) {
-      throw new Error('端口 ' + port + ' 在 12 秒内始终不可用：'
-        + (lastErr !== null && lastErr.message !== undefined ? lastErr.message : '未知原因'));
+    if (boundSrv === null) {
+      this.lastFailAt = Date.now();
+      this.lastFailPort = port;
+      this.lastFailMsg = lastErrMsg;
+      throw new Error('端口 ' + port + ' 启动失败：' + this.lastFailMsg
+        + '（若后台托管已在该端口运行，请先停止后台托管）');
     }
-    s.on('connect', (client: socket.TCPSocketConnection) => {
+    // [SP-FIX-STOP-EPOCH] 绑上了，但期间有人调过 stop() → 立刻释放并报错，
+    // 绝不留孤儿监听
+    if (this.stopEpoch !== myEpoch) {
+      try {
+        const scStop: SrvClosable = boundSrv as SrvClosable;
+        if (scStop.close !== undefined) {
+          await scStop.close();
+        }
+      } catch (e) {
+      }
+      this.logger('启动过程中收到停止请求，已释放端口 ' + port);
+      throw new Error('网关启动过程中收到停止请求，已中止');
+    }
+    boundSrv.on('connect', (client: socket.TCPSocketConnection) => {
       this.serve(client);
     });
-    this.srv = s;
+    this.srv = boundSrv;
     this.port = port;
     this.token = token;
     this.isRunning = true;
+    this.lastFailAt = 0;
+    this.lastFailPort = 0;
+    this.lastFailMsg = '';
     this.logger('API 网关已监听 ' + bindAddr + ':' + port);
   }
 
+  /**
+   * [SP-FIX-EPOCH-V2] 外部停止：先递增代际 → **等在途 startInternal 彻底中止并释放** → 再关已绑定套接字。
+   *
+   * 旧实现的漏洞：`if (old === null) return` 让 stop() 在 startInternal 正处于
+   * listen 重试循环（此时 srv 还是 null）时立刻返回，调用方以为停了，
+   * 而 startInternal 随后绑上端口留在进程里 —— 退出/交接后台时抢占 18790。
+   */
   async stop(): Promise<void> {
-    if (this.srv !== null) {
+    this.stopEpoch++;
+    if (this.startingTask !== null) {
       try {
-        // TCPSocketServer 没有 close()（1.2.2 源码这里写错了，release 构建直接编译失败）。
-        // 摘掉 connect 监听即可让端口释放，服务实例随后被 GC 回收。
-        this.srv.off('connect');
+        await this.startingTask;
+      } catch (e) {
+        // 在途启动被本次 stop 中止是预期路径
+      }
+    }
+    await this.closeServer();
+  }
+
+  /**
+   * [SP-FIX-EPOCH-V2] 内部纯关闭：不递增 stopEpoch、不反向等待 startingTask，彻底无环等。
+   * 供 stop() 与 startInternal() 共用。
+   */
+  private async closeServer(): Promise<void> {
+    if (this.closingTask !== null) {
+      await this.closingTask;
+      return;
+    }
+    const old: socket.TCPSocketServer | null = this.srv;
+    const oldPort: number = this.port;
+    this.srv = null;
+    this.isRunning = false;
+    if (old === null) {
+      return;
+    }
+    const job: Promise<void> = (async (): Promise<void> => {
+      try {
+        old.off('connect');
       } catch (e) {
       }
-      this.srv = null;
-      this.isRunning = false;
+      // ── 真正释放端口 ──────────────────────────────────────────
+      // 旧代码注释说「TCPSocketServer 没有 close()」，只摘 connect 监听就当停掉了。
+      // 那是 API 12 时代的结论；API 20+ 已提供 close()，本机是 API 26。
+      // 不调 close() 的后果：端口继续被这个实例持有，下一次 start 必然 listen 失败。
+      try {
+        const closable: SrvClosable = old as SrvClosable;
+        if (closable.close !== undefined) {
+          await closable.close();
+        }
+      } catch (e) {
+        this.logger('关闭监听失败：' + (e as Error).message);
+      }
+      this.lastStoppedPort = oldPort;
+      this.lastStoppedAt = Date.now();
       this.logger('API 网关已停止');
+    })();
+    this.closingTask = job;
+    try {
+      await job;
+    } finally {
+      if (this.closingTask === job) {
+        this.closingTask = null;
+      }
     }
   }
 
@@ -208,15 +408,22 @@ export class ApiServer {
           client.close().catch(() => {});
         } catch (e) {
         }
+        // [SP-FIX-LEAK] 兜底关连接时也摘掉监听器
+        try { client.off('message'); client.off('close'); client.off('error'); } catch (e) {}
       }
     }, 15000);
     client.on('close', () => {
       done = true;
       clearTimeout(idleTimer);
+      // [SP-FIX-LEAK] 连接关闭后摘掉监听器，防止长会话累积 socket 监听器
+      try { client.off('message'); client.off('error'); } catch (e) {}
     });
     client.on('error', () => {
       done = true;
       clearTimeout(idleTimer);
+      // [SP-FIX-LEAK] 出错同样摘掉监听器并兜底关连接
+      try { client.off('message'); client.off('close'); client.off('error'); } catch (e) {}
+      try { client.close().catch(() => {}); } catch (e) {}
     });
     client.on('message', (info: socket.SocketMessageInfo) => {
       if (done) {
@@ -227,6 +434,8 @@ export class ApiServer {
       if (bufLen + chunk.length > 3 * 1024 * 1024) {
         done = true;
         clearTimeout(idleTimer);
+        // [SP-FIX-LEAK-V3] 超限回包前先摘监听器，避免关闭时残留引用
+        try { client.off('message'); } catch (e) { }
         this.reply(client, 413, '{"ok":false,"error":"request too large"}');
         return;
       }
@@ -255,9 +464,12 @@ export class ApiServer {
           if (bufLen > 64 * 1024) {
             done = true;
             clearTimeout(idleTimer);
+            // [SP-FIX-LEAK-V3] 先摘监听器再关，避免 fd 泄漏
+            try { client.off('message'); } catch (e) { }
+            try { client.off('close'); } catch (e) { }
+            try { client.off('error'); } catch (e) { }
             try {
-              // [DSH-FIX-P06] close() 返回 Promise，加 .catch 避免未捕获 rejection
-              client.close().catch(() => {});
+              client.close().catch(() => { });
             } catch (e) {
             }
           }
@@ -286,6 +498,13 @@ export class ApiServer {
         const rawPath: string = firstLine.length > 1 ? firstLine[1] : '/';
         const qIdx: number = rawPath.indexOf('?');
         path = qIdx >= 0 ? rawPath.substring(0, qIdx) : rawPath;
+        if (headEnd + 4 + contentLength > 3 * 1024 * 1024) {
+          done = true;
+          clearTimeout(idleTimer);
+          try { client.off('message'); } catch (e) { }
+          this.reply(client, 413, '{"ok":false,"code":413,"error":"request too large"}');
+          return;
+        }
       }
 
       if (bufLen - (headEnd + 4) < contentLength) {
@@ -293,6 +512,10 @@ export class ApiServer {
       }
       done = true;
       clearTimeout(idleTimer);
+      // [SP-FIX-LEAK-V2] 请求体收齐后立刻摘掉 message 监听器：
+      // 后续回包走 reply()，不需要再收数据；留着会让连接对象在 close 前多挂一个引用，
+      // 也是 CLOSE_WAIT 堆积的成因之一。
+      try { client.off('message'); } catch (e) { }
       let body: string = '';
       if (contentLength > 0) {
         try {
@@ -306,6 +529,11 @@ export class ApiServer {
   }
 
   private reqTimeout(path: string): number {
+    // ── 分档原则：按 Gateway 里该端点**最坏串行耗时**给，不是按"看起来复杂"给。 ──
+    // 给太大 → 通道僵死时队列被占死，超时熔断迟迟不触发；
+    // 给太小 → 合法慢操作被误杀，还会触发 Gateway.reset 把好会话也砍掉。
+
+    // 极重：几十秒起步的批量操作
     if (path === '/v1/app/list') {
       return 95000;
     }
@@ -313,41 +541,76 @@ export class ApiServer {
       return 65000;
     }
     if (path === '/v1/device/memory') {
-      return 50000;
+      // [SP-FIX-TIMEOUT-TIGHT] 已改为 free -m，内层 20s、实测 0.3s；50s 只会让僵死时白占队列
+      return 25000;
     }
-    if (path === '/v1/screen/capture' || path === '/v1/shell' || path === '/v1/ui/dump' ||
-      path === '/v1/file/read' || path === '/v1/file/base64' || path === '/v1/app/detail' ||
-      path === '/v1/log/hilog' || path === '/v1/log/events' || path === '/v1/log/crash' ||
-      path === '/v1/log/crashDetail' || path === '/v1/device/top' || path === '/v1/device/cpu' ||
-      path === '/v1/net/traffic' || path === '/v1/process/detail' || path === '/v1/app/shared' ||
-      path === '/v1/app/patch' || path === '/v1/net/http' || path === '/v1/screen/unlock') {
+    // 重：单次命令 30s 量级，或「命令 + 大文件 base64」两段串行
+    if (path === '/v1/ui/dump' || path === '/v1/file/base64' || path === '/v1/app/start') {
+      return 60000;
+    }
+    // 中重：单次 20–30s 或两段 15s 串行
+    if (path === '/v1/screen/capture' || path === '/v1/shell' || path === '/v1/file/read' ||
+      path === '/v1/app/detail' || path === '/v1/log/hilog' || path === '/v1/log/events' ||
+      path === '/v1/log/crash' || path === '/v1/log/crashDetail' || path === '/v1/device/top' ||
+      path === '/v1/device/cpu' || path === '/v1/net/traffic' || path === '/v1/process/detail' ||
+      path === '/v1/app/shared' || path === '/v1/app/patch' || path === '/v1/net/http' ||
+      path === '/v1/screen/unlock' || path === '/v1/file/list' || path === '/v1/device/cluster' ||
+      // [SP-FIX-TIMEOUT-INVERT] cleanBundle / uninstall 内层就是 30000ms，
+      // 放进 25000 档会造成「外层 < 内层」倒挂：大应用清缓存/卸载超过 25s 会被提前 504
+      // 并强杀会话。迁回 35000 档。
+      path === '/v1/app/clean' || path === '/v1/app/uninstall') {
       return 35000;
     }
+    // 中：内层 10–20s，外层给 25s 留一次重连余量
+    if (path === '/v1/process/kill' || path === '/v1/app/stop' || path === '/v1/screen/wake' ||
+      path === '/v1/device' || path === '/v1/device/udid' ||
+      path === '/v1/device/params' || path === '/v1/device/storage' ||
+      path === '/v1/device/cpufreq' || path === '/v1/net/iface' || path === '/v1/net/sockets' ||
+      path === '/v1/process/list' || path === '/v1/file/write') {
+      return 25000;
+    }
+    // 轻但内层 10s 的写操作：18s 足够，给太大会让僵死时白占队列
+    if (path === '/v1/file/remove') {
+      return 18000;
+    }
+    // 轻：几乎瞬回，给 18s 就够；给太大会让通道僵死时白占队列
     return 18000;
   }
 
   private dispatch(client: socket.TCPSocketConnection, method: string, path: string,
                    body: string, token: string): void {
     this.logger('请求 ' + method + ' ' + path);
-    // 纯本地端点绕过串行队列：capabilities 不碰 hdcd；已在线时的 ping 直接瞬回
+    // [SP-FIX-FAST-PING] 纯本地端点永远绕过串行队列：capabilities 不碰 hdcd；ping 无论是否已连 hdcd 都瞬回，不被慢请求堵死
     if (path === '/v1/capabilities' && token === this.token) {
       this.reply(client, 200, this.localCapabilities());
       return;
     }
-    if (method !== 'OPTIONS' && path === '/v1/ping' && Gateway.isQuickAlive()) {
+    if (method !== 'OPTIONS' && path === '/v1/ping') {
+      const alive: boolean = Gateway.isQuickAlive();
       this.reply(client, 200, '{"ok":true,"service":"starpivot","version":"' + this.ver() +
-        '","port":' + this.port + ',"broker":true,"keepAlive":"' + this.keepAliveMode + '"}');
+        '","port":' + this.port + ',"broker":' + (alive ? 'true' : 'false') + ',"keepAlive":"' + this.keepAliveMode + '"}');
       return;
     }
+    if (this.pending >= 4) {
+      this.logger('队列已满 (' + this.pending + ')，快速拒绝: ' + method + ' ' + path);
+      this.reply(client, 503, '{"ok":false,"code":503,"error":"gateway busy: pending queue full"}');
+      return;
+    }
+    this.pending++;
     const maxMs: number = this.reqTimeout(path);
     // 全部请求排队串行：底层 hdcd 会话只有一条，并发会让回包错位、甚至卡死整条通道
     const job: () => Promise<void> = async (): Promise<void> => {
+      // [SP-FIX-KA-ISOLATE] 进入队列开始执行才计 inFlight（排队中的不算，排队的不占 hdcd 通道）
+      this.inFlight++;
       // 超时熔断：按端点真实耗时设上限，避免误杀合法慢操作（如 appList/capture/install）
       let timer: number = -1;
       const timeout: Promise<string> = new Promise<string>((resolve) => {
         timer = setTimeout(() => resolve('{"ok":false,"code":504,"error":"gateway timeout"}'), maxMs);
       });
       try {
+        // [SP-FIX-RESET-SEQ] 记录本请求发起时刻的 resetSeq：超时 reset 时带回去校验，
+        // 避免"本请求超时 → reset"把下一个已经开跑的请求的新会话误杀。
+        const seq: number = Gateway.getResetSeq();
         const routeP: Promise<string> = this.route(method, path, body, token);
         // [DSH-FIX-P06] 防止超时后 routeP 仍在后台执行并 reject 时触发未捕获 Promise rejection
         routeP.catch(() => {});
@@ -356,7 +619,7 @@ export class ApiServer {
         let timedOut: boolean = false;
         const wrappedTimeout: Promise<string> = timeout.then((v: string) => {
           timedOut = true;
-          Gateway.reset();
+          Gateway.reset(seq);
           return v;
         });
         payload = await Promise.race<string>([routeP, wrappedTimeout]);
@@ -364,13 +627,22 @@ export class ApiServer {
         if (timedOut) {
           this.logger('请求超时，已 reset 网关会话: ' + method + ' ' + path);
         }
-        const code: number = (payload.indexOf('"code":401') >= 0) ? 401
-          : (payload.indexOf('"code":504') >= 0 ? 504 : 200);
+        // [SP-FIX-HTTP-CODE] 状态码必须与 body 里的 code 一致。
+        // 旧实现漏了 "code":502 这一档：截屏失败时 body 是 {"ok":false,"code":502,...}
+        // 但回给客户端的是 HTTP 200 —— 调用方 curl 拿到的就是 200，等于把失败伪装成成功。
+        const code: number = payload.indexOf('"code":401') >= 0 ? 401
+          : (payload.indexOf('"code":400') >= 0 ? 400
+            : (payload.indexOf('"code":504') >= 0 ? 504
+              : (payload.indexOf('"code":503') >= 0 ? 503
+                : (payload.indexOf('"code":502') >= 0 ? 502 : 200))));
         this.reply(client, code, payload);
       } catch (e) {
         clearTimeout(timer);
         this.logger('路由异常: ' + JSON.stringify(e));
         this.reply(client, 500, '{"ok":false,"error":"internal error"}');
+      } finally {
+        this.inFlight--;
+        this.pending--;
       }
     };
     this.queue = this.queue.then(job, job);
@@ -378,16 +650,22 @@ export class ApiServer {
 
   private reply(client: socket.TCPSocketConnection, code: number, payload: string): void {
     // [SP-FIX-REPLY] Build the whole HTTP response as BYTES, then send in 16KB ArrayBuffer chunks.
-    const enc: util.TextEncoder = new util.TextEncoder();
-    const bodyBytes: Uint8Array = payload.length > 0 ? enc.encodeInto(payload) : new Uint8Array(0);
-    const headStr: string = 'HTTP/1.1 ' + code + ' ' + (code === 200 ? 'OK' : (code === 401 ? 'Unauthorized' : 'Error')) + '\r\n' +
+    const bodyBytes: Uint8Array = payload.length > 0 ? this.textEncoder.encodeInto(payload) : new Uint8Array(0);
+    const reason: string = code === 200 ? 'OK'
+      : (code === 400 ? 'Bad Request'
+        : (code === 401 ? 'Unauthorized'
+          : (code === 413 ? 'Payload Too Large'
+            : (code === 502 ? 'Bad Gateway'
+              : (code === 503 ? 'Service Unavailable'
+                : (code === 504 ? 'Gateway Timeout' : 'Error'))))));
+    const headStr: string = 'HTTP/1.1 ' + code + ' ' + reason + '\r\n' +
       'Content-Type: application/json; charset=utf-8\r\n' +
       'Access-Control-Allow-Origin: *\r\n' +
       'Access-Control-Allow-Headers: *\r\n' +
       'Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n' +
       'Content-Length: ' + bodyBytes.length + '\r\n' +
       'Connection: close\r\n\r\n';
-    const headBytes: Uint8Array = enc.encodeInto(headStr);
+    const headBytes: Uint8Array = this.textEncoder.encodeInto(headStr);
     const all: Uint8Array = new Uint8Array(headBytes.length + bodyBytes.length);
     all.set(headBytes, 0);
     all.set(bodyBytes, headBytes.length);
@@ -400,18 +678,29 @@ export class ApiServer {
         await client.send({ data: sliceBuf });
       }
     };
+    // [SP-FIX-LEAK-V2] 关连接必须「先摘监听器再 close」。
+    //
+    // 实测（40 分钟压测，18 分钟后全部端点 25 秒超时）：
+    //   netstat 显示 12+ 个 CLOSE_WAIT、5 个 FIN_WAIT2、3 个 ESTABLISHED 卡住不放。
+    //   CLOSE_WAIT 的含义是「对端已 FIN，本端还没 close」——典型 fd 泄漏。
+    //
+    // 原实现只调 client.close()，没摘 on('message')/on('close')/on('error')。
+    // close() 在某些时序下不会真正释放，且残留监听器让连接对象保持可达，
+    // 累积到一定数量后 socket 资源耗尽，所有新请求都卡在 send 上直到 25 秒超时。
+    //
+    // 修复：close 前统一 off 掉三个监听器，并在 close 后再补一次兜底。
+    const closeOnce = (): void => {
+      try { client.off('message'); } catch (e) { }
+      try { client.off('close'); } catch (e) { }
+      try { client.off('error'); } catch (e) { }
+      try {
+        client.close().catch(() => { });
+      } catch (e) { }
+    };
     sendChunks().then(() => {
-      try {
-        // [DSH-FIX-P06] close() 返回 Promise，加 .catch 避免未捕获 rejection
-        client.close().catch(() => {});
-      } catch (e) {
-      }
+      closeOnce();
     }).catch(() => {
-      try {
-        // [DSH-FIX-P06] close() 返回 Promise，加 .catch 避免未捕获 rejection
-        client.close().catch(() => {});
-      } catch (e) {
-      }
+      closeOnce();
     });
   }
 
@@ -458,7 +747,7 @@ export class ApiServer {
     }
     if (path === '/v1/shell') {
       if (!this.shellOn) {
-        return '{"ok":false,"error":"shell 端点未开启：请在 App 的「接口」页打开「允许第三方应用执行 shell」"}';
+        return '{"ok":false,"error":"shell 端点未开启：请在 App 的「中枢」页打开「/v1/shell」"}';
       }
       const cmd: string = req.cmd === undefined ? '' : req.cmd;
       if (cmd.length === 0) {
@@ -470,12 +759,13 @@ export class ApiServer {
       return this.execJson(r);
     }
     if (path === '/v1/screen/capture') {
-      // 可选 width / height：默认 1600 宽，高度按屏幕比例；传 0 表示原分辨率 / 按比例
-      const w: number = req.width === undefined ? 1600 : req.width;
+      // 可选 width / height：默认 720 宽，高度按屏幕比例；失败时把设备侧真实原因带回来
+      const w: number = req.width === undefined ? 720 : req.width;
       const h: number = req.height === undefined ? 0 : req.height;
       const b64: string = await Gateway.capture(w, h);
       if (b64.length === 0) {
-        return '{"ok":false,"error":"截屏失败"}';
+        const why: string = Gateway.lastCaptureError.length > 0 ? Gateway.lastCaptureError : '截屏失败';
+        return '{"ok":false,"code":502,"error":' + JSON.stringify(why) + '}';
       }
       return '{"ok":true,"mime":"image/jpeg","base64":' + JSON.stringify(b64) + '}';
     }
@@ -526,41 +816,66 @@ export class ApiServer {
       return '{"ok":true,"count":' + items.length + ',"items":' + JSON.stringify(items) + '}';
     }
     if (path === '/v1/process/kill') {
-      const r: ExecResult = await Gateway.killProcess(req.pid === undefined ? 0 : req.pid);
+      if (typeof req.pid !== 'number' || !Number.isInteger(req.pid) || req.pid <= 0) {
+        return '{"ok":false,"code":400,"error":"pid 必须为正整数"}';
+      }
+      const r: ExecResult = await Gateway.killProcess(req.pid);
       return this.execJson(r);
     }
     if (path === '/v1/file/list') {
-      const r: ExecResult = await Gateway.listDir(req.path === undefined ? '/data/local/tmp' : req.path);
+      const r: ExecResult = await Gateway.listDir(typeof req.path === 'string' && req.path.length > 0 ? req.path : '/data/local/tmp');
       return this.execJson(r);
     }
     if (path === '/v1/file/read') {
-      const r: ExecResult = await Gateway.readFile(req.path === undefined ? '' : req.path);
+      const p: string = typeof req.path === 'string' ? req.path : '';
+      if (p.length === 0) {
+        return '{"ok":false,"code":400,"error":"缺少 path"}';
+      }
+      const r: ExecResult = await Gateway.readFileLimited(p, 524288);
       return this.execJson(r);
     }
     if (path === '/v1/file/base64') {
-      const p: string = req.path === undefined ? '' : req.path;
+      const p: string = typeof req.path === 'string' ? req.path : '';
       if (p.length === 0) {
-        return '{"ok":false,"error":"缺少 path"}';
+        return '{"ok":false,"code":400,"error":"缺少 path"}';
       }
-      const b64: string = await Gateway.pullBase64(p);
+      // [SP-FIX-BASE64-BUDGET] 必须传预算。不传时 pullBase64 内部是 60s/90s × 2 次重试，
+      // 而外层 reqTimeout 只给 60s —— 一旦卡顿就会 504，且 resetIfIdle 拿不到 LocalHdc 锁，
+      // 单条 hdcd 队列继续被占死。留 5 秒余量给回包。
+      const b64: string = await Gateway.pullBase64(p, 0, 55000);
       return '{"ok":' + (b64.length > 0 ? 'true' : 'false') + ',"size":' + String(b64.length)
         + ',"base64":' + JSON.stringify(b64) + '}';
     }
     if (path === '/v1/file/write') {
-      const r: ExecResult = await Gateway.writeFile(req.path === undefined ? '' : req.path,
-        req.content === undefined ? '' : req.content);
+      const p: string = typeof req.path === 'string' ? req.path : '';
+      if (p.length === 0) {
+        return '{"ok":false,"code":400,"error":"缺少 path"}';
+      }
+      const r: ExecResult = await Gateway.writeFile(p, typeof req.content === 'string' ? req.content : '');
       return this.execJson(r);
     }
     if (path === '/v1/file/remove') {
-      const r: ExecResult = await Gateway.removeFile(req.path === undefined ? '' : req.path);
+      const p: string = typeof req.path === 'string' ? req.path : '';
+      if (p.length === 0) {
+        return '{"ok":false,"code":400,"error":"缺少 path"}';
+      }
+      const r: ExecResult = await Gateway.removeFile(p);
       return this.execJson(r);
     }
     if (path === '/v1/app/uninstall') {
-      const r: ExecResult = await Gateway.uninstall(req.bundle === undefined ? '' : req.bundle);
+      const b: string = typeof req.bundle === 'string' ? req.bundle : '';
+      if (b.length === 0) {
+        return '{"ok":false,"code":400,"error":"缺少 bundle"}';
+      }
+      const r: ExecResult = await Gateway.uninstall(b);
       return this.execJson(r);
     }
     if (path === '/v1/app/start') {
-      const r: ExecResult = await Gateway.startApp(req.bundle === undefined ? '' : req.bundle);
+      const b: string = typeof req.bundle === 'string' ? req.bundle : '';
+      if (b.length === 0) {
+        return '{"ok":false,"code":400,"error":"缺少 bundle"}';
+      }
+      const r: ExecResult = await Gateway.startApp(b);
       return this.execJson(r);
     }
     if (path === '/v1/app/list') {
@@ -638,16 +953,28 @@ export class ApiServer {
       return this.execJson(r);
     }
     if (path === '/v1/screen/unlock') {
-      // 安全约束：PIN 只能来自本机保存，不接受任何入参传入
-      const pin: string = Gateway.localPin();
+      // [DSH-UNLOCK-PIN] 允许入参传入 PIN：优先用 req.pin，没传才回落到本机保存值。
+      // 上游原实现只读本机保存值，导致无界面的后台 worker / 第三方调用方无法解锁。
+      // 安全考虑：PIN 经 HTTP 传输，调用方需自行保证通道可信（默认监听 127.0.0.1）。
+      const bodyPin: string = req.pin === undefined ? '' : req.pin;
+      const pin: string = bodyPin.length > 0 ? bodyPin : Gateway.localPin();
       if (pin.length === 0) {
-        return '{"ok":false,"error":"本机未保存 PIN，请先在 App 的「解锁」页设置"}';
+        return '{"ok":false,"error":"未提供 PIN：请在 body 传 pin，或先在 App 的「中枢」页保存解锁 PIN"}';
       }
       const delay: number = req.delay === undefined ? 800 : req.delay;
       const gap: number = req.gap === undefined ? 300 : req.gap;
       const off: boolean = req.off === undefined ? false : req.off;
-      const d = display.getDefaultDisplaySync();
-      const r: ExecResult = await Gateway.unlock(pin, delay, gap, d.width, d.height, off);
+      let sw: number = 1260;
+      let sh: number = 2720;
+      try {
+        const d = display.getDefaultDisplaySync();
+        if (d.width > 0 && d.height > 0) {
+          sw = d.width;
+          sh = d.height;
+        }
+      } catch (e) {
+      }
+      const r: ExecResult = await Gateway.unlock(pin, delay, gap, sw, sh, off);
       return this.execJson(r);
     }
     if (path === '/v1/log/crash') {

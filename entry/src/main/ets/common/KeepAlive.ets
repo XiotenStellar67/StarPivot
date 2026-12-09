@@ -42,10 +42,12 @@ const REFRESH_MS: number = 240000;
  * 我们不需要定位，不该为了保活去骗一个定位权限。
  */
 const MODES: string[] = [
-  'multiDeviceConnection',
   'dataTransfer',
+  'multiDeviceConnection',
   'taskKeeping'
 ];
+
+export type KeepListener = (running: boolean, mode: string, msg: string) => void;
 
 export class KeepAlive {
   private static running: boolean = false;
@@ -55,6 +57,45 @@ export class KeepAlive {
   private static ctx: common.UIAbilityContext | null = null;
   private static locOn: boolean = false;
   private static fixCount: number = 0;
+  private static cancelSubscribed: boolean = false;
+  private static listener: KeepListener | null = null;
+  private static reassertP: Promise<boolean> | null = null;
+
+  static setListener(cb: KeepListener | null): void {
+    KeepAlive.listener = cb;
+  }
+
+  private static notify(): void {
+    const cb: KeepListener | null = KeepAlive.listener;
+    if (cb !== null) {
+      try {
+        cb(KeepAlive.running, KeepAlive.mode, KeepAlive.msg);
+      } catch (e) {
+      }
+    }
+  }
+
+  private static ensureCancelWatch(): void {
+    if (KeepAlive.cancelSubscribed) {
+      return;
+    }
+    try {
+      backgroundTaskManager.on('continuousTaskCancel', (info: backgroundTaskManager.ContinuousTaskCancelInfo) => {
+        hilog.warn(DOMAIN, TAG, 'continuousTaskCancel fired: reason=%{public}d id=%{public}d',
+          info.reason, info.id);
+        KeepAlive.disarm();
+        KeepAlive.stopLocWatch();
+        KeepAlive.running = false;
+        KeepAlive.mode = '';
+        KeepAlive.msg = '系统已撤回长时保活（reason ' + info.reason + '），跨应用长任务请激活后台';
+        KeepAlive.notify();
+      });
+      KeepAlive.cancelSubscribed = true;
+    } catch (e) {
+      const err = e as BusinessError;
+      hilog.warn(DOMAIN, TAG, 'subscribe continuousTaskCancel failed: %{public}s', JSON.stringify(err));
+    }
+  }
 
   static isRunning(): boolean {
     return KeepAlive.running;
@@ -103,6 +144,7 @@ export class KeepAlive {
       return r;
     }
 
+    KeepAlive.ensureCancelWatch();
     const errs: string[] = [];
     for (let i = 0; i < MODES.length; i++) {
       const m: string = MODES[i];
@@ -182,8 +224,12 @@ export class KeepAlive {
       hilog.info(DOMAIN, TAG, 'continuous task refreshed');
     } catch (e) {
       const err = e as BusinessError;
-      KeepAlive.msg = '刷新失败（可能已被系统撤销）：' + err.code + ' ' + err.message;
+      KeepAlive.running = false;
+      KeepAlive.mode = '';
+      KeepAlive.disarm();
+      KeepAlive.msg = '长时保活已失效（已被系统撤销）：' + err.code + ' ' + err.message;
       hilog.warn(DOMAIN, TAG, 'refresh failed: %{public}s', JSON.stringify(err));
+      KeepAlive.notify();
     }
   }
 
@@ -221,8 +267,18 @@ export class KeepAlive {
     KeepAlive.locOn = false;
   }
 
-  /** 回到前台时对账：以为自己开着、其实被系统撤了，就重新申请 */
-  static async reassert(ctx: common.UIAbilityContext): Promise<boolean> {
+  /** 回到前台时对账：以为自己开着、其实被系统撤了，就重新申请或如实通知 UI */
+  static reassert(ctx: common.UIAbilityContext): Promise<boolean> {
+    if (KeepAlive.reassertP !== null) {
+      return KeepAlive.reassertP;
+    }
+    KeepAlive.reassertP = KeepAlive.doReassert(ctx).finally(() => {
+      KeepAlive.reassertP = null;
+    });
+    return KeepAlive.reassertP;
+  }
+
+  private static async doReassert(ctx: common.UIAbilityContext): Promise<boolean> {
     if (!KeepAlive.running) {
       return false;
     }
@@ -237,7 +293,9 @@ export class KeepAlive {
       hilog.warn(DOMAIN, TAG, 'reassert failed, retry start: %{public}s', JSON.stringify(err));
       KeepAlive.running = false;
       KeepAlive.mode = '';
+      KeepAlive.disarm();
       const r: KeepResult = await KeepAlive.start(ctx);
+      KeepAlive.notify();
       return r.ok;
     }
   }

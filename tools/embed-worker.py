@@ -70,6 +70,36 @@ def main() -> None:
     if size < 1024 or size > 16 * 1024 * 1024:
         die('worker HAP 体积 %d 不在 1KB~16MB 之间' % size)
 
+    # ── [SP-FIX-EMBED-VERIFY] 校验 worker HAP 内部真实元数据 ──────────
+    # 历史事故：只构建 entry@default、没构建 entry@ohosTest，主包升到 1.2.7.31 而
+    # 内嵌 worker 还是 1.2.7.30，manifest 里却按命令行参数写了新版本号 —— 两张表对不上，
+    # 应用内 uid 2000 的 bm install 直接报 9568273。这里必须拿 worker 自己 module.json 说话。
+    with zipfile.ZipFile(a.worker) as zw:
+        if 'module.json' not in zw.namelist():
+            die('worker HAP 缺少 module.json')
+        wmj = json.loads(zw.read('module.json').decode('utf-8'))
+        w_app = wmj.get('app', {})
+        w_mod = wmj.get('module', {})
+        if w_app.get('bundleName') != a.bundle:
+            die('worker bundleName 不符：期望 %s，实际 %s'
+                % (a.bundle, w_app.get('bundleName')))
+        if w_mod.get('name') != a.module:
+            die('worker moduleName 不符：期望 %s，实际 %s'
+                % (a.module, w_mod.get('name')))
+        if w_app.get('versionCode') != a.version_code:
+            die('worker versionCode 不符：期望 %s，实际 %s\n'
+                '  → 多半是只构建了 entry@default、没构建 entry@ohosTest。\n'
+                '  → 先跑：node hvigorw.js assembleHap -p product=default -p module=entry@ohosTest'
+                % (a.version_code, w_app.get('versionCode')))
+        if 'ets/sourceMaps.map' in zw.namelist():
+            die('worker 仍含 ets/sourceMaps.map，请先运行 tools/strip-worker.py')
+        if 'pack.info' in zw.namelist():
+            wpi = json.loads(zw.read('pack.info').decode('utf-8'))
+            wmods = [m.get('distro', {}).get('moduleName')
+                     for m in wpi.get('summary', {}).get('modules', [])]
+            if wmods != [a.module]:
+                die('worker pack.info 包含多模块或模块名不符：%s（须先运行 tools/strip-worker.py）' % wmods)
+
     with zipfile.ZipFile(a.main) as z:
         names = z.namelist()
         for n in names:
@@ -77,6 +107,15 @@ def main() -> None:
                 die('主包已内嵌过 worker（%s），拒绝递归内嵌' % n)
         if 'module.json' not in names:
             die('主包里没有 module.json，不像一个 HAP')
+        # 主包版本与 debug 标志也要对得上
+        mmj = json.loads(z.read('module.json').decode('utf-8'))
+        m_app = mmj.get('app', {})
+        if m_app.get('versionCode') != a.version_code:
+            die('主包 versionCode 不符：期望 %s，实际 %s'
+                % (a.version_code, m_app.get('versionCode')))
+        if m_app.get('debug') != w_app.get('debug'):
+            die('主包与 worker 的 debug 标志不一致（main=%s, worker=%s），release 包请先用 strip-worker.py 处理 worker'
+                % (m_app.get('debug'), w_app.get('debug')))
 
     digest = sha256_of(a.worker)
     manifest = {

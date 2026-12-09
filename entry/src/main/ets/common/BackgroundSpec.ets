@@ -44,6 +44,14 @@ export class ApiConfig {
   token: string = '';
   apiShell: boolean = false;
   listenAll: boolean = false;
+  /**
+   * 热点保活开关。默认开。
+   *
+   * 为什么必须塞进这份共享配置：保活跑在 worker 里，而 preferences 按模块隔离，
+   * worker 用 entry_test 的 context 读不到主模块写的 hotspotKeep 键。
+   * 这份文件是 base 级共享的，是两端唯一可靠的开关通道。
+   */
+  hotspotKeep: boolean = true;
   updatedAt: number = 0;
 }
 
@@ -78,11 +86,27 @@ export class BackgroundStatus {
   servedCount: number = 0;
   /** 当前走的通道：local（本机 hdcd）/ pc（电脑 broker）/ none */
   channel: string = 'none';
+  // ── 热点保活（worker 侧定时 ping 热点网桥对端，防热点因空闲自动断开）──
+  /** 保活定时器是否在跑 */
+  hotspotOn: boolean = false;
+  /** 已尝试轮数 */
+  hotspotRounds: number = 0;
+  /** 成功轮数 ＝ 界面上「已保活 N 次」 */
+  hotspotOk: number = 0;
+  /** 最后一次成功发包时刻 */
+  hotspotLastAt: number = 0;
+  /** 最后一次成功打到的对端 IP */
+  hotspotPeer: string = '';
 }
 
 /**
  * 判活：必须是 running、有心跳、心跳在窗口内，且没超过会话截止时间。
  * 时间回拨（age < 0）一律判离线，宁可多激活一次也不假装在线。
+ *
+ * [SP-FIX-TRISTATE] 这个函数保留原语义（boolean），因为它是 UI 与测试的稳定契约。
+ * 但**它不能回答「为什么不算在线」**：心跳过期既可能是进程退了，也可能是进程被
+ * 系统冻结 —— 两者在布尔里被压成同一个 false，界面于是把「冻结」说成「没运行」。
+ * 需要区分时用下面的 judgeHeartbeat() + Liveness（见文件末尾）。
  */
 export function isOnline(st: BackgroundStatus, now: number = Date.now()): boolean {
   if (st === null || st === undefined) {
@@ -112,4 +136,316 @@ export function removeQuietly(path: string): void {
     }
   } catch (e) {
   }
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// 状态文件的三种读法：不存在 / 坏掉 / 读到了
+// ────────────────────────────────────────────────────────────────────────────
+//
+// [SP-FIX-TRISTATE] 旧 status() 把「文件不存在」「JSON 坏掉」「超过 64 KB」
+// 一起塞进 `new BackgroundStatus()`，和「真的没在跑」返回的是同一个对象。
+// 界面于是把「读不出来」说成「未运行」—— 这是最坏的一种错误：它让人以为
+// 答案是确定的。这里按 dshm-boot-rescue-plugin 的 null-就是-null 原则拆开：
+// 判不出就明说是判不出，绝不塞默认值。
+
+/** 文件根本不在：从来没激活过，或者被清理过 */
+export const LOAD_MISSING: string = 'missing';
+/** 读到了，且解析出一个对象 */
+export const LOAD_OK: string = 'ok';
+/** 文件在，但不是合法 JSON 对象 */
+export const LOAD_BROKEN: string = 'broken';
+/** 文件在，但大得不合理（> 64 KB），拒绝当状态读 */
+export const LOAD_OVERSIZE: string = 'oversize';
+/** 读文件本身失败（权限 / IO） */
+export const LOAD_UNREADABLE: string = 'unreadable';
+
+/** 状态文件的读取上限：正常的 BackgroundStatus 序列化后不到 1 KB */
+export const STATUS_MAX_BYTES: number = 65536;
+
+/**
+ * 读取结果。`status` 只在 state===LOAD_OK 时非 null —— 这是刻意的：
+ * 任何调用方想拿字段，都必须先把 state 判掉，编译器会替我们挡住「顺手取默认值」。
+ */
+export class StatusLoad {
+  state: string = LOAD_MISSING;
+  status: BackgroundStatus | null = null;
+  /** 给用户看的细节：坏在哪、多大了、异常原文 */
+  detail: string = '';
+  /** 读到时的字节数，-1 = 没读到 */
+  bytes: number = -1;
+
+  ok(): boolean {
+    return this.state === LOAD_OK && this.status !== null;
+  }
+}
+
+/** 纯解析：把文件原文变成三态结论（不碰文件系统，可单测） */
+export function parseStatusRaw(raw: string): StatusLoad {
+  const r: StatusLoad = new StatusLoad();
+  r.bytes = raw.length;
+  if (raw.length > STATUS_MAX_BYTES) {
+    r.state = LOAD_OVERSIZE;
+    r.detail = '状态文件 ' + raw.length + ' 字符，超过上限 ' + STATUS_MAX_BYTES
+      + '（被谁写坏了？）';
+    return r;
+  }
+  const t: string = raw.trim();
+  if (t.length === 0) {
+    r.state = LOAD_BROKEN;
+    r.detail = '状态文件是空的（0 字节或只有空白）';
+    return r;
+  }
+  let parsed: BackgroundStatus | null = null;
+  try {
+    parsed = JSON.parse(t) as BackgroundStatus;
+  } catch (e) {
+    r.state = LOAD_BROKEN;
+    r.detail = '状态文件不是合法 JSON：' + (e as Error).message + '（原文末 80 字：'
+      + (t.length > 80 ? t.substring(t.length - 80) : t) + '）';
+    return r;
+  }
+  if (parsed === null || parsed === undefined || typeof parsed !== 'object') {
+    r.state = LOAD_BROKEN;
+    r.detail = '状态文件解析出来不是对象（而是 ' + (parsed === null ? 'null' : typeof parsed) + '）';
+    return r;
+  }
+  if (typeof parsed.heartbeatAt !== 'number' || !Number.isFinite(parsed.heartbeatAt)) {
+    // 关键字段类型不对同样算坏：硬读下去会得到 NaN，NaN 参与比较全为 false，
+    // 判活会静默变成「离线」，又回到「读不出 = 没运行」的老坑里。
+    r.state = LOAD_BROKEN;
+    r.detail = '状态文件缺 heartbeatAt 或类型不是数字（拿到 ' + typeof parsed.heartbeatAt + '）';
+    return r;
+  }
+  r.state = LOAD_OK;
+  r.status = parsed;
+  return r;
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// 判活的语义字段：为什么不算在线
+// ────────────────────────────────────────────────────────────────────────────
+//
+// [SP-FIX-FREEZE] isOnline() 只有一个 boolean，它答不了「进程退了」和「进程被冻结」
+// 的区别。冻结（HarmonyOS 后台冻结）时进程还在、内存还在、端口还绑着，但事件循环
+// 停了 —— 心跳文件停在旧值不更新，于是布尔判成 false，界面说「未运行」，
+// 而用户看到的是「刚才还能用」。把结论拆成字段之后，每一段有自己的名字：
+//   live-*    —— 在跑（心跳新鲜，或探测复核过）
+//   frozen    —— 心跳停了 + running=true + 探测也不通 → 极可能被冻结
+//   stalled   —— 心跳停了 + running=true + 探测不通 + 它本来就没托管网关（不能怪冻结）
+//   stopped   —— 心跳停了 + running=false（worker 自己收尾写过这一笔）
+//   broken    —— 状态读不出来（判不出，不是「没运行」）
+//   never     —— 从来没有心跳文件
+
+/** 探测结果的保鲜期：超过这个时间就不再拿它下结论 */
+export const PROBE_FRESH_MS: number = 9000;
+/** 两次探测的最小间隔：界面 1.5 秒刷一次，这里硬限到 5 秒一次 */
+export const PROBE_MIN_GAP_MS: number = 5000;
+/** 单次探测的连接/读取上限：本机回环，1.5 秒还不回就是真不回 */
+export const PROBE_TIMEOUT_MS: number = 1500;
+
+export const LIVE_FRESH: string = 'live';
+export const LIVE_HEARTBEAT_STALE: string = 'live-heartbeat-stale';
+export const LIVE_FROZEN: string = 'frozen';
+export const LIVE_STALLED: string = 'stalled';
+export const LIVE_EXPIRED: string = 'expired';
+export const LIVE_STOPPED: string = 'stopped';
+export const LIVE_CLOCK_SKEW: string = 'clock-skew';
+export const LIVE_NEVER: string = 'never';
+export const LIVE_BROKEN: string = 'broken';
+
+/** 一次本地 ping 探测的快照。只描述「事实」，不下结论 —— 结论留给 judgeLiveness */
+export class ProbeSnapshot {
+  /** 有没有探过（false = 从未探测，结论里不能说「不通」） */
+  done: boolean = false;
+  /** 探测时用的端口 */
+  port: number = 0;
+  /** 探测时刻 */
+  at: number = 0;
+  /** 探测耗时 */
+  costMs: number = 0;
+  /**
+   * TCP 三次握手是否成功。这一位是「冻结」和「没了」的分水岭：
+   * 进程被冻结时监听 socket 还挂在核里，握手照旧成功，只是没人回 HTTP；
+   * 进程真没了，握手直接被拒（RST）。只看「ping 失败」会把两者混为一谈。
+   */
+  connected: boolean = false;
+  /** 是否拿到 200 且 ok:true */
+  ok: boolean = false;
+  /** 失败原因（超时 / refused / 非 200 / 解析失败） */
+  detail: string = '';
+}
+
+export class Liveness {
+  /** 唯一该被 UI 当「在线」用的字段 */
+  online: boolean = false;
+  /** 语义状态，见 LIVE_* 常量 */
+  state: string = LIVE_NEVER;
+  /** 心跳年龄（ms），-1 = 没有心跳 */
+  heartbeatAgeMs: number = -1;
+  /** 心跳停了但 running=true：值得探测/提示「可能被冻结」 */
+  suspectedFreeze: boolean = false;
+  /** 这次结论用的探测是否还在保鲜期内 */
+  probeFresh: boolean = false;
+  /** 命中的说明，直接可贴进界面 */
+  detail: string = '';
+
+  label(): string {
+    if (this.state === LIVE_FRESH) {
+      return '在线';
+    }
+    if (this.state === LIVE_HEARTBEAT_STALE) {
+      return '在线（心跳停更）';
+    }
+    if (this.state === LIVE_FROZEN) {
+      return '疑似冻结';
+    }
+    if (this.state === LIVE_STALLED) {
+      return '无心跳';
+    }
+    if (this.state === LIVE_EXPIRED) {
+      return '会话到期';
+    }
+    if (this.state === LIVE_STOPPED) {
+      return '已停止';
+    }
+    if (this.state === LIVE_CLOCK_SKEW) {
+      return '时钟异常';
+    }
+    if (this.state === LIVE_BROKEN) {
+      return '状态异常';
+    }
+    return '未激活';
+  }
+}
+
+function ageText(ms: number): string {
+  if (ms < 1000) {
+    return ms + ' ms';
+  }
+  if (ms < 60000) {
+    return Math.round(ms / 1000) + ' 秒';
+  }
+  return Math.round(ms / 60000) + ' 分钟';
+}
+
+/**
+ * 把「三态读取结果 + 探测快照」判成一个 Liveness。
+ *
+ * 三条不许违反的规则：
+ *   1. 读不出（broken/oversize/unreadable）永远不等于「没在运行」—— state 走 broken，
+ *      online 保守取 false，但 detail 必须说清「判不出」而不是「没有」。
+ *   2. 说「冻结」必须有证据链：心跳停 + running=true + 它本该在托管网关（serving）
+ *      + 探测真的不通；缺任何一条就降级成 stalled（无心跳），不硬扣帽子。
+ *   3. 探测结果有保鲜期；过期的探测只能用来「不下结论」，不能用来「证明不通」。
+ */
+export function judgeLiveness(load: StatusLoad, probe: ProbeSnapshot,
+                              now: number = Date.now()): Liveness {
+  const l: Liveness = new Liveness();
+  if (load.state === LOAD_MISSING) {
+    l.state = LIVE_NEVER;
+    l.detail = '没有心跳文件：这台设备上还没激活过后台会话';
+    return l;
+  }
+  if (load.state !== LOAD_OK || load.status === null) {
+    l.state = LIVE_BROKEN;
+    l.detail = '心跳文件读不出来，无法判断是否在线：' + load.detail;
+    return l;
+  }
+  const st: BackgroundStatus = load.status;
+  l.probeFresh = probe.done && probe.at > 0 && (now - probe.at) >= 0 &&
+    (now - probe.at) <= PROBE_FRESH_MS;
+  if (st.heartbeatAt <= 0) {
+    l.state = LIVE_NEVER;
+    l.detail = '状态文件里没有心跳时间（进程可能刚写了一次初始状态就被收走）';
+    return l;
+  }
+  const age: number = now - st.heartbeatAt;
+  l.heartbeatAgeMs = age;
+  if (age < 0) {
+    l.state = LIVE_CLOCK_SKEW;
+    l.detail = '心跳时间在未来（差 ' + ageText(-age) + '），按判活约定一律算离线';
+    return l;
+  }
+  const expired: boolean = st.expiresAt > 0 && now >= st.expiresAt;
+  if (expired) {
+    l.state = LIVE_EXPIRED;
+    l.detail = '会话已到期（截止 ' + st.expiresAt + '），进程可能还活着但不再服务';
+    return l;
+  }
+  if (age <= ONLINE_WINDOW_MS) {
+    l.state = LIVE_FRESH;
+    l.online = st.running === true;
+    l.detail = l.online
+      ? ('心跳 ' + ageText(age) + ' 前 · 端口 ' + st.port + ' · 已服务 ' + st.servedCount + ' 次')
+      : ('心跳新鲜但状态写着 running=false，按离线处理');
+    return l;
+  }
+  // ── 心跳过期：从这里开始才需要区分「退了」和「被冻结」 ──
+  if (st.running !== true) {
+    l.state = LIVE_STOPPED;
+    l.detail = '心跳停在 ' + ageText(age) + ' 前，且状态已写 running=false（正常收尾）';
+    return l;
+  }
+  if (l.probeFresh && probe.ok) {
+    // 探测通了 → 服务确实在响应。心跳停更说明的是「写盘那条路坏了」，
+    // 而不是「进程没了」。这在 storageFailed 场景真的会发生，不能判成离线。
+    l.state = LIVE_HEARTBEAT_STALE;
+    l.online = true;
+    l.detail = '心跳停在 ' + ageText(age) + ' 前，但 127.0.0.1:' + probe.port + ' 的 /v1/ping 有响应（'
+      + probe.costMs + ' ms）→ 服务在跑，心跳写盘失败或写盘被限流';
+    return l;
+  }
+  if (l.probeFresh && !probe.ok && probe.connected) {
+    // 握手成功、HTTP 不回 —— 这是「被冻结」唯一站得住的证据：
+    // 监听 socket 还在内核里（所以能 accept），但事件循环停了（所以没人回包）。
+    // 进程真被杀了的话 socket 会跟着消失，握手会直接 RST，落到下面那个分支。
+    l.state = LIVE_FROZEN;
+    l.suspectedFreeze = true;
+    l.detail = '心跳停在 ' + ageText(age) + ' 前，TCP 到 127.0.0.1:' + probe.port
+      + ' 能握手但 HTTP 无响应（' + probe.detail + '）→ 进程还在、端口还占着，事件循环停了，'
+      + '符合系统冻结的特征'
+      + (st.serving === true ? '' : '（注意：状态里 serving 不是 true，但也可能只是那一笔没写成）');
+    return l;
+  }
+  if (l.probeFresh && !probe.ok && !probe.connected) {
+    // 连都连不上 = socket 已经不在 = 进程大概率真没了。
+    // 这里不下「冻结」的结论，否则用户会去等一个不会自愈的状态。
+    l.state = LIVE_STALLED;
+    l.detail = '心跳停在 ' + ageText(age) + ' 前，且 127.0.0.1:' + probe.port
+      + ' 连不上（' + probe.detail + '）→ 进程多半已经退出（端口已释放），可以重新激活';
+    return l;
+  }
+  // 没有保鲜期内的探测：只能承认「判不出是退了还是冻了」，并说明下一步
+  l.state = LIVE_STALLED;
+  l.suspectedFreeze = true;
+  l.detail = '心跳停在 ' + ageText(age) + ' 前，running=true；正在用 /v1/ping 复核'
+    + (probe.done ? ('（上次探测已过期 ' + ageText(now - probe.at) + '）') : '（尚未探测）');
+  return l;
+}
+
+/**
+ * 该不该发起一次探测。
+ *
+ * 判据同时满足才探，避免把 online() 变成高频网络请求：
+ *   · 心跳已过期（新鲜时心跳本身就是最好的证据，探测毫无信息增益）
+ *   · 状态说 running=true（running=false 已经能下结论了）
+ *   · 端口可用（port<=0 时没得探）
+ *   · 距上次探测 ≥ PROBE_MIN_GAP_MS
+ *   · 上一次探测不在保鲜期内（刚探过就不必再探）
+ */
+export function shouldProbe(st: BackgroundStatus | null, probe: ProbeSnapshot,
+                            lastStartAt: number, now: number = Date.now()): boolean {
+  if (st === null || st.running !== true || st.port <= 0) {
+    return false;
+  }
+  if (st.heartbeatAt <= 0 || now - st.heartbeatAt <= ONLINE_WINDOW_MS) {
+    return false;
+  }
+  if (now - lastStartAt < PROBE_MIN_GAP_MS) {
+    return false;
+  }
+  if (probe.done && (now - probe.at) >= 0 && (now - probe.at) <= PROBE_FRESH_MS) {
+    return false;
+  }
+  return true;
 }

@@ -1,11 +1,15 @@
 import { common, bundleManager } from '@kit.AbilityKit';
+import { util } from '@kit.ArkTS';
 import { fileIo as fs } from '@kit.CoreFileKit';
+import { socket } from '@kit.NetworkKit';
 import { ExecResult } from './Broker';
 import { Gateway } from './Gateway';
 import { InstallProgress, WorkerInstaller, WorkerManifest } from './WorkerInstaller';
 import {
-  BackgroundStatus, MAX_RUN_SECONDS, STATUS_FILE, STOP_FILE, WORKER_MODE, WORKER_MODULE, WORKER_RUNNER,
-  isOnline, removeQuietly, writeTextAtomic
+  BackgroundStatus, Liveness, LOAD_BROKEN, LOAD_MISSING, LOAD_OK, LOAD_OVERSIZE, LOAD_UNREADABLE,
+  MAX_RUN_SECONDS, PROBE_MIN_GAP_MS, PROBE_TIMEOUT_MS, ProbeSnapshot, STATUS_FILE, STOP_FILE, StatusLoad,
+  WORKER_MODE, WORKER_MODULE, WORKER_RUNNER, isOnline, judgeLiveness, parseStatusRaw, removeQuietly,
+  shouldProbe, writeTextAtomic
 } from './BackgroundSpec';
 
 /**
@@ -63,6 +67,14 @@ export class LaunchResult {
 export class BackgroundHost {
   private ctx: common.Context;
   private installer: WorkerInstaller;
+  /** 最近一次状态读取的三态结果。status() 与 statusLoad() 共用，一次轮询只读一次盘 */
+  private lastLoad: StatusLoad = new StatusLoad();
+  /** 最近一次 /v1/ping 探测快照（只描述事实，不下结论） */
+  private probe: ProbeSnapshot = new ProbeSnapshot();
+  /** 上次发起探测的时刻，用于节流 */
+  private probeStartAt: number = 0;
+  /** 探测在途标记：并发调用 liveness() 时不重复发请求 */
+  private probeInFlight: boolean = false;
 
   constructor(ctx: common.Context) {
     this.ctx = ctx;
@@ -82,26 +94,205 @@ export class BackgroundHost {
     return this.dir() + '/' + STOP_FILE;
   }
 
-  /** 读心跳。文件不存在 / JSON 坏掉都返回一个「未运行」的空状态，不抛 */
-  status(): BackgroundStatus {
+  /**
+   * 读心跳，**三态**返回。
+   *
+   * [SP-FIX-TRISTATE] 旧实现把「文件不在 / JSON 坏 / 超过 64 KB / 读异常」四种情况
+   * 统统 `return new BackgroundStatus()`，和「真的没在跑」是同一个对象 ——
+   * 界面于是把「读不出来」显示成「未运行」，用户按「未运行」去处理，
+   * 而实际原因可能是状态文件被写坏了。这里不做默认值兜底：
+   *   · 文件不在          → LOAD_MISSING，status = null
+   *   · 在但解析不了      → LOAD_BROKEN / LOAD_OVERSIZE，status = null，detail 说明坏在哪
+   *   · 读文件本身就失败  → LOAD_UNREADABLE，status = null
+   * 想拿字段必须先判 state —— 编译器会替我们挡住「顺手取默认值」。
+   */
+  statusLoad(): StatusLoad {
+    let exists: boolean = false;
     try {
-      if (!fs.accessSync(this.statusPath())) {
-        return new BackgroundStatus();
-      }
-      const raw: string = fs.readTextSync(this.statusPath());
-      if (raw.length > 65536) {
-        return new BackgroundStatus();
-      }
-      const st: BackgroundStatus = JSON.parse(raw) as BackgroundStatus;
-      return st === null || st === undefined ? new BackgroundStatus() : st;
+      exists = fs.accessSync(this.statusPath());
     } catch (e) {
-      return new BackgroundStatus();
+      const bad: StatusLoad = new StatusLoad();
+      bad.state = LOAD_UNREADABLE;
+      bad.detail = '探测状态文件是否存在时出错：' + (e as Error).message;
+      this.lastLoad = bad;
+      return bad;
     }
+    if (!exists) {
+      const miss: StatusLoad = new StatusLoad();
+      miss.state = LOAD_MISSING;
+      miss.detail = '状态文件不存在：' + this.statusPath() + '（这台设备上还没激活过后台会话）';
+      this.lastLoad = miss;
+      return miss;
+    }
+    let raw: string = '';
+    try {
+      raw = fs.readTextSync(this.statusPath());
+    } catch (e) {
+      const unread: StatusLoad = new StatusLoad();
+      unread.state = LOAD_UNREADABLE;
+      unread.detail = '读状态文件失败：' + (e as Error).message;
+      this.lastLoad = unread;
+      return unread;
+    }
+    const parsed: StatusLoad = parseStatusRaw(raw);
+    this.lastLoad = parsed;
+    return parsed;
   }
 
-  /** 心跳是否新鲜（6 秒窗口） */
+  /**
+   * 读心跳，保持原签名（Index.ets 直接把它赋给 @State bgStatus）。
+   *
+   * 为了不破坏调用方，这里**只能**返回 BackgroundStatus；但语义改成：
+   * 读不出来时返回的对象 running=false、state 写明是哪一种读失败、message 是原因。
+   * 也就是说「未知」不再伪装成「空状态」—— 想知道到底是哪一种，用 statusLoad()。
+   */
+  status(): BackgroundStatus {
+    const r: StatusLoad = this.statusLoad();
+    if (r.ok() && r.status !== null) {
+      return r.status;
+    }
+    const st: BackgroundStatus = new BackgroundStatus();
+    st.running = false;
+    st.state = r.state;
+    st.message = r.detail;
+    return st;
+  }
+
+  /** 心跳是否新鲜（6 秒窗口）。语义与旧版一致：只看心跳，不发网络请求 */
   online(): boolean {
     return isOnline(this.status());
+  }
+
+  /** 最近一次读取的三态结果（不重复读盘） */
+  lastStatusLoad(): StatusLoad {
+    return this.lastLoad;
+  }
+
+  /**
+   * 判活：三态读取 + （必要时）一次本机 /v1/ping 探测。
+   *
+   * [SP-FIX-FREEZE] online() 只看心跳文件，而 HarmonyOS 冻结进程时心跳停在旧值 ——
+   * 于是「被冻结」和「进程没了」在界面上是同一句话。这里补一条证据链，
+   * 但**不是每次调用都发请求**：
+   *   · 心跳新鲜（≤6 秒）→ 心跳本身就是最好的证据，直接返回，0 次网络；
+   *   · running=false / 会话已到期 / port<=0 → 已经能下结论，0 次网络；
+   *   · 距上次探测 < 5 秒，或上次探测还在 9 秒保鲜期内 → 复用旧快照，0 次网络；
+   *   · 只有「心跳过期 + running=true + 有端口 + 距上次探测 ≥5 秒」才探一次，
+   *     探测自带 1.5 秒硬超时，不会拖住 1.5 秒一次的界面轮询。
+   *
+   * 探测走 socket 而不是 Gateway.exec：它必须**绕过串行队列**。
+   * Gateway.exec 会排到 hdcd 会话后面，通道一忙就永不到期；而这里要的
+   * 恰恰是「此刻有没有人在回包」这个独立信号。
+   */
+  async liveness(): Promise<Liveness> {
+    const load: StatusLoad = this.statusLoad();
+    const now: number = Date.now();
+    const st: BackgroundStatus | null = load.ok() ? load.status : null;
+    if (shouldProbe(st, this.probe, this.probeStartAt, now) && !this.probeInFlight) {
+      // 先推进探测定点，再置在途标记：并发调用会在这里看到「刚探过」而直接复用旧快照，
+      // 不会又发一次请求。
+      this.probeStartAt = now;
+      this.probeInFlight = true;
+      try {
+        this.probe = await BackgroundHost.pingPort(st !== null ? st.port : 0);
+      } catch (e) {
+        const fail: ProbeSnapshot = new ProbeSnapshot();
+        fail.done = true;
+        fail.port = st !== null ? st.port : 0;
+        fail.at = Date.now();
+        fail.detail = '探测异常：' + (e as Error).message;
+        this.probe = fail;
+      } finally {
+        this.probeInFlight = false;
+      }
+    }
+    return judgeLiveness(load, this.probe, Date.now());
+  }
+
+  /** 最近一次探测快照（供界面展示「刚才探过什么」） */
+  lastProbe(): ProbeSnapshot {
+    return this.probe;
+  }
+
+  /**
+   * 向本机端口发一次最小 HTTP 请求，记录「握手成功」与「HTTP 有响应」两个独立事实。
+   *
+   * 为什么分两个：进程被冻结时监听 socket 仍在内核里（握手成功），但事件循环停了
+   * （HTTP 不回）；进程真没了则握手被拒。只记一个 ok 会把这两种状态混成一样。
+   */
+  private static async pingPort(port: number): Promise<ProbeSnapshot> {
+    const p: ProbeSnapshot = new ProbeSnapshot();
+    p.done = true;
+    p.port = port;
+    p.at = Date.now();
+    const t0: number = Date.now();
+    if (!(port > 0) || port > 65535) {
+      p.detail = '端口不合法：' + port;
+      return p;
+    }
+    let tcp: socket.TCPSocket | null = null;
+    try {
+      tcp = socket.constructTCPSocketInstance();
+    } catch (e) {
+      p.detail = '建 socket 失败：' + (e as Error).message;
+      p.costMs = Date.now() - t0;
+      return p;
+    }
+    const sock: socket.TCPSocket = tcp;
+    let answered: boolean = false;
+    try {
+      await sock.connect({
+        address: { address: '127.0.0.1', port: port, family: 1 },
+        timeout: PROBE_TIMEOUT_MS
+      });
+      p.connected = true;
+    } catch (e) {
+      p.connected = false;
+      p.detail = '握手失败（端口已释放，进程多半已退出）：' + (e as Error).message;
+      p.costMs = Date.now() - t0;
+      try {
+        sock.close().catch(() => {});
+      } catch (e2) {
+      }
+      return p;
+    }
+    // 回调必须在 connect 成功之后挂：TCPSocket 在 connect 时会重置监听器表，
+    // 先挂的回调会被覆盖，收到的帧全部丢失（LocalHdc.makeSocket 里踩过同一个坑）。
+    try {
+      sock.on('message', (info: socket.SocketMessageInfo) => {
+        try {
+          const txt: string = util.TextDecoder.create('utf-8').decodeToString(new Uint8Array(info.message));
+          if (txt.indexOf('"ok":true') >= 0 || txt.indexOf('200 OK') >= 0) {
+            answered = true;
+          }
+        } catch (e) {
+        }
+      });
+      sock.on('error', () => {
+        // 出错就当作「没有回包」，让下面的超时逻辑统一收口
+      });
+    } catch (e) {
+    }
+    // 握手成功：发一条最小请求，最多再等 PROBE_TIMEOUT_MS
+    try {
+      await sock.send({ data: 'GET /v1/ping HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n' });
+      const deadline: number = Date.now() + PROBE_TIMEOUT_MS;
+      while (!answered && Date.now() < deadline) {
+        await sleep(80);
+      }
+    } catch (e) {
+      p.detail = '握手成功但发请求失败：' + (e as Error).message;
+    }
+    try {
+      sock.close().catch(() => {});
+    } catch (e) {
+    }
+    p.ok = answered;
+    p.costMs = Date.now() - t0;
+    if (!answered && p.detail.length === 0) {
+      p.detail = '握手成功但 ' + PROBE_TIMEOUT_MS + ' ms 内没有 HTTP 回包';
+    }
+    return p;
   }
 
   manifest(): Promise<WorkerManifest> {
@@ -118,7 +309,12 @@ export class BackgroundHost {
 
   /** 只装不启：把工作模块装到设备上，界面不退出 */
   async installOnly(onProgress: (p: InstallProgress) => void): Promise<boolean> {
-    return await this.installer.ensure(onProgress);
+    // [SP-FIX-ISINSTALLED] allowSelfInstall 置 true。
+    // 版本校验生效后，「系统里有 entry_test 但版本旧」会落到重装分支；
+    // 若这里仍是 false，用户点「激活后台」只会收到一句「请先手动装一次 worker HAP」，
+    // 而那正是 AGC 坏包（内嵌 1.2.7.26）在真机上的表现 —— 永远修不好。
+    // 内嵌 rawfile 就是本包自带的同版本 worker，路径与签名都一致，可以自行覆盖安装。
+    return await this.installer.ensure(onProgress, true);
   }
 
   /**
@@ -129,7 +325,9 @@ export class BackgroundHost {
    */
   async activate(seconds: number, onProgress: (p: InstallProgress) => void): Promise<LaunchResult> {
     const result: LaunchResult = new LaunchResult();
-    result.installed = await this.installer.ensure(onProgress);
+    // [SP-FIX-ISINSTALLED] 同上：版本不符时要允许用内嵌 worker 覆盖重装，
+    // 否则升级主包后 worker 永远是旧的。
+    result.installed = await this.installer.ensure(onProgress, true);
 
     // 清掉上一次的停止标记，否则新会话刚起来就自己退了
     removeQuietly(this.stopPath());
