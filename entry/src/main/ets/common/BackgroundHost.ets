@@ -56,6 +56,17 @@ const WORKER_LOG: string = '/data/local/tmp/starpivot-worker.log';
 // [DSH-FIX-P02] 恢复为 MAX_RUN_SECONDS，避免 aa test 在 HeadlessWorker 初始化/长期驻留期间提前超时杀进程
 const WORKER_WAIT: number = MAX_RUN_SECONDS;
 
+/**
+ * 探测中止令牌。
+ *
+ * ArkTS 对结构化对象字面量类型（{ v: boolean }）的推断不如具名类型稳，
+ * 而且这里语义上是「一次探测的取消凭据」，值得有个名字。
+ * 用引用传递（class 实例），所以 probeBody 里读到的是同一个对象的最新值。
+ */
+export class AbortToken {
+  v: boolean = false;
+}
+
 export class LaunchResult {
   installed: boolean = false;
   /** 命令已交给设备侧 shell 调度 */
@@ -298,9 +309,11 @@ export class BackgroundHost {
     // 于是 liveness() 永不返回、UI 的 fire-and-forget 永远等不到结果。
     // 这里用 Promise.race 兜住整体，超时即返回「未完成」快照 —— 判不出就说不清，
     // 绝不把「探测没跑完」当成「进程已死」。
-    const work: Promise<ProbeSnapshot> = BackgroundHost.probeBody(p, port, t0);
+    const aborted: AbortToken = new AbortToken();
+    const work: Promise<ProbeSnapshot> = BackgroundHost.probeBody(p, port, t0, aborted);
     const deadline: Promise<ProbeSnapshot> = new Promise<ProbeSnapshot>((resolve: (v: ProbeSnapshot) => void) => {
       setTimeout(() => {
+        aborted.v = true;
         const to: ProbeSnapshot = new ProbeSnapshot();
         to.done = true;
         to.port = port;
@@ -316,8 +329,17 @@ export class BackgroundHost {
     return await Promise.race([work, deadline]);
   }
 
-  /** 探测主体：连、发、收。异常与超时都在这里收口，最终由 pingPort 的 finish/race 定稿 */
-  private static async probeBody(p: ProbeSnapshot, port: number, t0: number): Promise<ProbeSnapshot> {
+  /**
+   * 探测主体：连、发、收。异常与超时都在这里收口，最终由 pingPort 的 finish/race 定稿。
+   *
+   * [SP-FIX-PROBE-ABORT] aborted 是共享的中止令牌。pingPort 的总超时一旦兑现，
+   * 必须让这里知道并**主动关闭 socket** —— Promise.race 只是不再等这个 promise，
+   * 并不会取消它；如果 sock.send() 真的挂在不可写的内核缓冲上，这个 async 函数
+   * 会一直停在 await 处，socket 永远不释放。探测是每 5 秒可能发起一次的热路径，
+   * 泄漏累积起来会吃光 fd。
+   */
+  private static async probeBody(p: ProbeSnapshot, port: number, t0: number,
+                                 aborted: AbortToken): Promise<ProbeSnapshot> {
     const finish = (): ProbeSnapshot => {
       p.at = Date.now();
       p.costMs = p.at - t0;
@@ -337,6 +359,14 @@ export class BackgroundHost {
         address: { address: '127.0.0.1', port: port, family: 1 },
         timeout: PROBE_TIMEOUT_MS
       });
+      if (aborted.v) {
+        // 超时先兑现了：这一次探测的结论已作废，别再往界面上写半截状态
+        try {
+          sock.close().catch(() => {});
+        } catch (e3) {
+        }
+        return finish();
+      }
       p.connected = true;
     } catch (e) {
       p.connected = false;
@@ -371,7 +401,7 @@ export class BackgroundHost {
     try {
       await sock.send({ data: 'GET /v1/ping HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n' });
       const deadline: number = Date.now() + PROBE_TIMEOUT_MS;
-      while (!answered && Date.now() < deadline) {
+      while (!answered && Date.now() < deadline && !aborted.v) {
         await sleep(80);
       }
     } catch (e) {
