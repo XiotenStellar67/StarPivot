@@ -37,7 +37,15 @@ const OK_RE: RegExp = /install\s+bundle\s+successfully/i;
 const FAIL_HINT_RE: RegExp = /\bfail|error|denied|not\s+allow|9568/i;
 
 /** 设备侧错误码：华为 bm 一律是 9568xxx 六位/七位，这里只认这一族 */
-const CODE_RE: RegExp = /(9568\d{3})/;
+// [SP-FIX-CODE-BOUNDARY] 必须带数字边界。
+//
+// 旧写法是裸的 /(9568\d{3})/，没有 \b 或前后断言 —— 于是
+// 19568322 里能匹配出 9568322、19568257 里能匹配出 9568257、
+// 95683220 也能匹配出前 7 位。设备回显里 ls -ln 的文件大小、
+// 时间戳、版本号都可能产出这种串，误归因的方向恰恰是最严重的那两条
+// （app_gallery / trust_root）。
+// 用 (?:^|[^0-9]) 前缀 + (?![0-9]) 后缀，覆盖行首与两侧非数字的情形。
+const CODE_RE: RegExp = /(?:^|[^0-9])(9568\d{3})(?![0-9])/;
 
 // ────────────────────────────────────────────────────────────────────────────
 // 一、归因表
@@ -209,6 +217,11 @@ export function classifyReject(out: string): InstallReject {
   //   bm install 在失败时可能先后输出多个码（例如先 9568257 再 9568269），
   //   终局结论通常在输出的最后 —— 取第一个会把「最终的失败原因」误报成中间阶段的原因。
   //   这里用 lastIndexOf 直接比位置，语义是「最后出现的已识别码赢」，不需要维护正则游标。
+  // [SP-FIX-CODE-BOUNDARY] 用与 CODE_RE 相同的边界规则定位，不再裸 lastIndexOf。
+  //
+  // 裸 lastIndexOf('9568322') 会在 '19568322' 里命中，与正则边界不一致；
+  // 统一成「带数字边界的正则 + 遍历匹配位置」，两种写法才不会有分歧。
+  // 目标仍是「最后出现的已识别码赢」：终局结论通常在输出末尾。
   let bestRule: RejectRule | null = null;
   let bestAt: number = -1;
   for (let i = 0; i < INSTALL_REJECT_RULES.length; i++) {
@@ -216,7 +229,18 @@ export function classifyReject(out: string): InstallReject {
     if (rule.code.length === 0) {
       continue;
     }
-    const at: number = r.raw.lastIndexOf(rule.code);
+    // 逐该码构造带边界正则，取它在原文中最后一次出现的下标
+    const one: RegExp = new RegExp('(?:^|[^0-9])' + rule.code + '(?![0-9])', 'g');
+    let at: number = -1;
+    let mm: RegExpExecArray | null = one.exec(r.raw);
+    while (mm !== null) {
+      at = mm.index;
+      // 防止零宽匹配死循环：正则至少吃掉 1 个字符（前缀组或数字本身）
+      if (mm[0].length === 0) {
+        one.lastIndex = one.lastIndex + 1;
+      }
+      mm = one.exec(r.raw);
+    }
     if (at > bestAt) {
       bestAt = at;
       bestRule = rule;

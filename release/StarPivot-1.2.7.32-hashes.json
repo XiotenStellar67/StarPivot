@@ -4,34 +4,46 @@
   "artifacts": {
     "release": {
       "file": "StarPivot-1.2.7.32-release.hap",
-      "bytes": 1971817,
-      "sha256": "3ac98c6de50e9f9ed773eaf03b652978da2efe3ca3842d44c625b0f34b725202",
+      "bytes": 1978593,
+      "sha256": "fa95d3b927760ac6268986f7103415e36035f4146fc945652670efa4a46add73",
       "embeddedWorker": {
-        "bytes": 1145199,
-        "sha256": "bcc8040b7183d99b69c48eac9f1f960f5ed29daae40c6b4a322ee5de77ff3d00",
-        "manifestSha256": "bcc8040b7183d99b69c48eac9f1f960f5ed29daae40c6b4a322ee5de77ff3d00",
+        "bytes": 1145200,
+        "sha256": "f14af4286b1e8924897ef38145c1623d95e82691d986629c92fa76c16eda7fe4",
+        "manifestSha256": "f14af4286b1e8924897ef38145c1623d95e82691d986629c92fa76c16eda7fe4",
         "versionCode": 10020102,
+        "anchorFound": true,
         "profileType": "release",
         "distributionType": "app_gallery"
       }
     },
     "debug": {
       "file": "StarPivot-1.2.7.32-debug.hap",
-      "bytes": 2388005,
-      "sha256": "5c46e1cb8f331a554f7e1521a9aed5562f0d0a3707260f4a05f85d8111c5aae3",
+      "bytes": 2385493,
+      "sha256": "a360b06dd454cad6e5e75e2d5bc983c68954031766b6828e76cde6dc9b11305f",
       "embeddedWorker": {
-        "bytes": 1145269,
-        "sha256": "ed6d09e98a370b622ab377b925479ba5a5eee6bff958cb8d3c1f9aae20522f98",
-        "manifestSha256": "ed6d09e98a370b622ab377b925479ba5a5eee6bff958cb8d3c1f9aae20522f98",
+        "bytes": 1145268,
+        "sha256": "93736eae7cda6b88df0b943dca634f7e78d1ab96b7ca77f8bc21df36a507b02b",
+        "manifestSha256": "93736eae7cda6b88df0b943dca634f7e78d1ab96b7ca77f8bc21df36a507b02b",
         "versionCode": 10020102,
+        "anchorFound": true,
         "profileType": "debug",
-        "distributionType": ""
+        "distributionType": null
       }
     },
     "app": {
       "file": "StarPivot-1.2.7.32.app",
-      "bytes": 1716085,
-      "sha256": "4abdfccd6de83ba95a1609e5c88c642f1d60013438b96f6f9be49a47bb2cf4c1"
+      "bytes": 1716863,
+      "sha256": "b7f2222ae5d3c52ed7b1ffd709058b5fbcc9021a888ed0f3a488b0c2b9fe853f",
+      "embeddedWorker": {
+        "bytes": 1145200,
+        "sha256": "f14af4286b1e8924897ef38145c1623d95e82691d986629c92fa76c16eda7fe4",
+        "manifestSha256": "f14af4286b1e8924897ef38145c1623d95e82691d986629c92fa76c16eda7fe4",
+        "versionCode": 10020102,
+        "anchorFound": true,
+        "profileType": "release",
+        "distributionType": "app_gallery"
+      },
+      "innerHap": "entry-default.hap"
     }
   }
 }

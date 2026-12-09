@@ -42,9 +42,16 @@ def _resolve_identity():
     code, name = _read_app_version()
     if code > 0 and name:
         return code, name
-    # 兜底：扫 release 目录找版本号，取版本号最大的一组
+    # 兜底：扫 release 目录找版本号，取版本号最大的一组。
+    #
+    # [SP-FIX-VERIFY-SCAN] 原实现 best 初值是 (0, '')，随后比较 k > best[0]，
+    # 而 k 是四元素 list、best[0] 是 int —— Python 3 里 list 与 int 不可比，
+    # 一进目录扫描分支就抛 TypeError。主路径（argv / app.json5）掩盖了它，
+    # 只有「两边都取不到」时才暴露，属于最难发现的那类假兜底。
+    # 现在比较键与初值都用四元素 list。
     import re as _re
-    best = (0, '')
+    best_key = [0, 0, 0, 0]
+    best_name = ''
     if os.path.isdir(RELEASE_DIR):
         for fn in os.listdir(RELEASE_DIR):
             m = _re.match(r'StarPivot-(\d+\.\d+\.\d+(?:\.\d+)?)-release\.hap$', fn)
@@ -52,9 +59,10 @@ def _resolve_identity():
                 continue
             parts = [int(x) for x in m.group(1).split('.')]
             k = (parts + [0, 0, 0, 0])[:4]
-            if k > best[0]:
-                best = (k, m.group(1))
-    return 0, best[1]
+            if k > best_key:
+                best_key = k
+                best_name = m.group(1)
+    return 0, best_name
 
 
 _vcode, _vname = _resolve_identity()

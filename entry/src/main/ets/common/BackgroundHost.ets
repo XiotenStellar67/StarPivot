@@ -57,14 +57,63 @@ const WORKER_LOG: string = '/data/local/tmp/starpivot-worker.log';
 const WORKER_WAIT: number = MAX_RUN_SECONDS;
 
 /**
- * 探测中止令牌。
+ * 一次探测会话的取消凭据 —— 同时持有 socket 句柄。
  *
- * ArkTS 对结构化对象字面量类型（{ v: boolean }）的推断不如具名类型稳，
- * 而且这里语义上是「一次探测的取消凭据」，值得有个名字。
- * 用引用传递（class 实例），所以 probeBody 里读到的是同一个对象的最新值。
+ * [SP-FIX-PROBE-SESSION] 上一版这里只有 : boolean，是个**假闭环**：
+ * socket 是 probeBody 的局部变量，超时回调拿不到它，只能置位一个布尔。
+ * 而 sock.send() 一旦永久挂起（这正是加总超时的原始动机），
+ * probeBody 永远走不到检查 borted.v 的那几行 ——
+ * 于是超时能返回 UI，socket 却**可能永久泄漏**，fd 会随探测轮次累积。
+ *
+ * 现在把 socket 登记进会话对象，超时回调直接持有引用并主动 close。
+ * closeOnce() 幂等：正常结束、异常、超时三条路径都走它，谁先到谁关，
+ * 避免「超时关了一次、probeBody 收尾又关一次」。
+ *
+ * 注意 ArkTS 限制：{ v: boolean; sock: ... } 这类对象字面量不能作类型声明
+ * （arkts-no-obj-literals-as-types，编译期 10605040），所以必须是具名 class。
  */
-export class AbortToken {
+export class ProbeSession {
+  /** 是否已中止（超时兑现） */
   v: boolean = false;
+  /** 本次探测的 socket；构造后由 probeBody 登记，超时回调据此关闭 */
+  sock: socket.TCPSocket | null = null;
+  /** 是否已经关闭过（幂等保护） */
+  closed: boolean = false;
+
+  /** 登记 socket。若登记时已中止（超时抢先），立刻关掉，不留给 probeBody */
+  attach(s: socket.TCPSocket): void {
+    this.sock = s;
+    if (this.v) {
+      this.closeOnce();
+    }
+  }
+
+  /**
+   * 幂等关闭。取消订阅再 close，并把错误吞掉 ——
+   * 这条路径上任何异常都不该冒泡到 UI（探测本来就在处理异常态）。
+   */
+  closeOnce(): void {
+    if (this.closed) {
+      return;
+    }
+    this.closed = true;
+    const s: socket.TCPSocket | null = this.sock;
+    this.sock = null;
+    if (s === null) {
+      return;
+    }
+    try {
+      // off() 只是退订，**不能**取消已 pending 的 send()；
+      // 真正让内核回收资源的是 close()。两步都做，避免回调在关闭期间继续写 p。
+      s.off('message');
+      s.off('error');
+    } catch (e) {
+    }
+    try {
+      s.close().catch(() => {});
+    } catch (e) {
+    }
+  }
 }
 
 export class LaunchResult {
@@ -264,6 +313,23 @@ export class BackgroundHost {
         this.probeInFlight = false;
       }
     }
+    // [SP-FIX-PROBE-STALE] 探测是 async 的，回来时磁盘上的心跳可能已经变了。
+    //
+    // 原实现直接用**探测前**读到的 load 调 judgeLiveness。若探测耗时接近
+    // PROBE_TOTAL_MS(3500ms)，这 3.5 秒里 worker 完全可能又写了一次心跳 ——
+    // 此时 probe.heartbeatAt === st.heartbeatAt 的比较是拿两份**旧的**数据互证，
+    // 结论看着「新鲜」，实际描述的是 3.5 秒前的状态。
+    //
+    // 修法：只有真的发起过探测的那一轮才重读一次；心跳变了就按新的 load 重判
+    // （新 load 通常直接命中 LIVE_FRESH，旧快照自然作废）。
+    // 没发起探测的分支不重读，避免把「每 1.5 秒一次」的轮询变成两次读盘。
+    if (this.probeStartAt === now) {
+      const after: StatusLoad = this.statusLoad();
+      const stAfter: BackgroundStatus | null = after.ok() ? after.status : null;
+      if (stAfter !== null && st !== null && stAfter.heartbeatAt !== st.heartbeatAt) {
+        return judgeLiveness(after, this.probe, Date.now());
+      }
+    }
     return judgeLiveness(load, this.probe, Date.now());
   }
 
@@ -309,11 +375,15 @@ export class BackgroundHost {
     // 于是 liveness() 永不返回、UI 的 fire-and-forget 永远等不到结果。
     // 这里用 Promise.race 兜住整体，超时即返回「未完成」快照 —— 判不出就说不清，
     // 绝不把「探测没跑完」当成「进程已死」。
-    const aborted: AbortToken = new AbortToken();
-    const work: Promise<ProbeSnapshot> = BackgroundHost.probeBody(p, port, t0, aborted);
+    const session: ProbeSession = new ProbeSession();
+    const work: Promise<ProbeSnapshot> = BackgroundHost.probeBody(p, port, t0, session);
+    let timer: number = -1;
     const deadline: Promise<ProbeSnapshot> = new Promise<ProbeSnapshot>((resolve: (v: ProbeSnapshot) => void) => {
-      setTimeout(() => {
-        aborted.v = true;
+      timer = setTimeout(() => {
+        session.v = true;
+        // 关键：直接关 socket，不是只置布尔位。
+        // send() 挂死时 probeBody 走不到任何检查点，只有这里能真正释放 fd。
+        session.closeOnce();
         const to: ProbeSnapshot = new ProbeSnapshot();
         to.done = true;
         to.port = port;
@@ -322,11 +392,16 @@ export class BackgroundHost {
         to.at = Date.now();
         to.costMs = to.at - t0;
         to.detail = '探测总超时（' + PROBE_TOTAL_MS + ' ms）：连接已' +
-          (p.connected ? '建立' : '未建立') + '，未能得出结论';
+          (p.connected ? '建立' : '未建立') + '，已主动关闭连接，未能得出结论';
         resolve(to);
       }, PROBE_TOTAL_MS);
     });
-    return await Promise.race([work, deadline]);
+    const winner: ProbeSnapshot = await Promise.race([work, deadline]);
+    // 清定时器：否则正常完成时那个 setTimeout 还会在 3500ms 后白跑一次
+    if (timer >= 0) {
+      clearTimeout(timer);
+    }
+    return winner;
   }
 
   /**
@@ -339,7 +414,7 @@ export class BackgroundHost {
    * 泄漏累积起来会吃光 fd。
    */
   private static async probeBody(p: ProbeSnapshot, port: number, t0: number,
-                                 aborted: AbortToken): Promise<ProbeSnapshot> {
+                                 session: ProbeSession): Promise<ProbeSnapshot> {
     const finish = (): ProbeSnapshot => {
       p.at = Date.now();
       p.costMs = p.at - t0;
@@ -353,18 +428,19 @@ export class BackgroundHost {
       return finish();
     }
     const sock: socket.TCPSocket = tcp;
+    // 登记到会话：超时回调据此能 close 到它。若登记时已经超时，
+    // attach() 内部会立刻 closeOnce()，下面的 connect 会自然失败 —— 不会泄漏。
+    session.attach(sock);
     let answered: boolean = false;
     try {
       await sock.connect({
         address: { address: '127.0.0.1', port: port, family: 1 },
         timeout: PROBE_TIMEOUT_MS
       });
-      if (aborted.v) {
-        // 超时先兑现了：这一次探测的结论已作废，别再往界面上写半截状态
-        try {
-          sock.close().catch(() => {});
-        } catch (e3) {
-        }
+      if (session.v) {
+        // 超时先兑现了：结论已作废，别再往快照里写半截状态。
+        // 关闭交给 closeOnce（幂等），避免与超时回调重复 close。
+        session.closeOnce();
         return finish();
       }
       p.connected = true;
@@ -374,10 +450,7 @@ export class BackgroundHost {
       // 端口可能是陈旧值、服务可能正在重启、也可能被别的进程占用后释放。
       p.detail = 'TCP 握手失败：' + (e as Error).message
         + '（可能原因：未在监听 / 正在重启 / 端口已失效 / 被其它进程短暂占用）';
-      try {
-        sock.close().catch(() => {});
-      } catch (e2) {
-      }
+      session.closeOnce();
       return finish();
     }
     // 回调必须在 connect 成功之后挂：TCPSocket 在 connect 时会重置监听器表，
@@ -398,19 +471,21 @@ export class BackgroundHost {
     } catch (e) {
     }
     // 握手成功：发一条最小请求，最多再等 PROBE_TIMEOUT_MS
+    if (session.v) {
+      // connect 期间就超时了：不要再发请求，直接收尾
+      session.closeOnce();
+      return finish();
+    }
     try {
       await sock.send({ data: 'GET /v1/ping HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n' });
       const deadline: number = Date.now() + PROBE_TIMEOUT_MS;
-      while (!answered && Date.now() < deadline && !aborted.v) {
+      while (!answered && Date.now() < deadline && !session.v) {
         await sleep(80);
       }
     } catch (e) {
       p.detail = '握手成功但发请求失败：' + (e as Error).message;
     }
-    try {
-      sock.close().catch(() => {});
-    } catch (e) {
-    }
+    session.closeOnce();
     p.ok = answered;
     if (!answered && p.detail.length === 0) {
       // 措辞收窄：只能陈述「可连接但未按时回包」，不能断言事件循环冻结。

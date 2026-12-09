@@ -544,7 +544,14 @@ export class WorkerInstaller {
         'ls -ln ' + target + ' 2>&1; ' + prefix + plan.command + '; echo ' + MARK_INSTALL,
         60000, MARK_INSTALL);
     };
+    // [SP-FIX-CHAN-HISTORY] 记录每次尝试「是否送达」，而不是只留最后一次。
+    //
+    // 原实现只保留一个 chanErr，被每次重试覆盖。于是出现这种情况时会说错话：
+    // 第一次已送达并被拒（它其实执行过）、第二次 -d 复核通道断掉 →
+    // 最终 chanErr 非空 → 文案说「无法判断 bm install 到底有没有执行」，
+    // 而第一次明明执行了并被明确拒绝。把「送没送达」按顺序记下来，文案才能说准。
     let attempts: number = 1;
+    const delivered: boolean[] = [];
     // [SP-FIX-CHANERR] 保留完整 ExecResult，不再只取 .out。
     //
     // Gateway.exec 在超时 / 断链 / 缺上下文时返回 { code: -1, out: '', err: 真实原因 }。
@@ -555,6 +562,7 @@ export class WorkerInstaller {
     let first: ExecResult = await runInstall('');
     let insOut: string = first.out;
     let chanErr: string = first.code === 0 ? '' : (first.err.length > 0 ? first.err : '（无错误详情，exit ' + first.code + '）');
+    delivered.push(first.code === 0);
     let verdict: InstallReject = classifyReject(insOut);
     // 唯一的重试方向：路径类拒绝（9568269）。签名类、分发类型类一律不重试。
     if (plan.retryOnPathError && verdict.kind === REJECT_PATH_INVALID && !looksInstalled(insOut)) {
@@ -588,6 +596,7 @@ export class WorkerInstaller {
         60000, MARK_INSTALL);
       insOut = first.out;
       chanErr = first.code === 0 ? '' : (first.err.length > 0 ? first.err : '（无错误详情，exit ' + first.code + '）');
+      delivered.push(first.code === 0);
       verdict = classifyReject(insOut);
     }
     const okEcho2: boolean = looksInstalled(insOut);
@@ -605,13 +614,23 @@ export class WorkerInstaller {
       await this.sh('rm -f ' + target, 20000);
       // 四类失败各说各话，不把一种伪装成另一种
       if (chanErr.length > 0) {
-        throw new Error('安装命令未能确认送达：' + chanErr
+        // [SP-FIX-CHAN-HISTORY] 按「已送达过的次数」分两种说法，不能一律说成「不知有没有执行」。
+        const okCount: number = delivered.filter((ok: boolean) => ok).length;
+        const head: string = okCount > 0
+          ? ('安装未能确认完成（前 ' + okCount + ' 次已送达并被拒，最后 ' + (attempts - okCount) + ' 次通道中断）：')
+          : '安装命令未能确认送达：';
+        const why: string = okCount > 0
+          ? ('前 ' + okCount + ' 次 bm install 确实送达了、并已被 bms 拒绝（见下方归因）；'
+            + '之后的重试在回执到达前通道中断，因此最后一次是否执行未知。'
+            + '真正的拦点在前面的拒绝，不在通道')
+          : ('网关/hdcd 通道在回执到达前中断，bm install 是否执行未知 —— '
+            + '这不是签名问题，也不是安装被拒');
+        throw new Error(head + chanErr
           + '\n· 做了什么：把 ' + m.sha256.substring(0, 12) + '（' + m.size + ' B）传到 ' + target
-          + '，执行 bm install 共 ' + attempts + ' 次；通道返回 code != 0'
-          + '\n· 为什么不行：网关/hdcd 通道在回执到达前中断，无法判断 bm install 到底有没有执行 —— '
-          + '这不是签名问题，也不是安装被拒'
+          + '，执行 bm install 共 ' + attempts + ' 次（送达 ' + okCount + ' 次）'
+          + '\n· 为什么不行：' + why
           + '\n· 该怎么办：先确认 /v1/ping 与 /v1/shell 可用（echo 1），再点一次「激活后台」；'
-          + '失败时把这段通道错误原文贴出来'
+          + '失败时把这段通道错误与设备回显一并贴出来'
           + (insOut.length > 0 ? ('\n· 设备侧残存回显：' + insOut.trim().slice(-200)) : ''));
       }
       if (verdict.classified && verdict.terminal) {

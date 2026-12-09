@@ -32,8 +32,13 @@ def worker_facts(hap_path):
     with zipfile.ZipFile(hap_path) as z:
         wb = z.read("resources/rawfile/starpivot-worker.hap")
         mj = json.loads(z.read("resources/rawfile/starpivot-worker.json").decode("utf-8"))
+    # [SP-FIX-TRISTATE] 三态，不要把「没读到」和「读到空值」都写成 ""。
+    # 前者说明锚点/窗口可能失效（需要人看），后者是 profile 真的没声明该字段
+    # （某些 debug profile 就是不带 app-distribution-type）。两者混在一起，
+    # 清单就失去了「这次解析到底成功没有」的信息。
     at = wb.find(b'{"version-name"')
-    win = wb[at:at + 8192].decode("utf-8", "ignore") if at >= 0 else ""
+    anchor_found = at >= 0
+    win = wb[at:at + 8192].decode("utf-8", "ignore") if anchor_found else ""
     mt = re.search(r'"type"\s*:\s*"(debug|release)"', win)
     md = re.search(r'"app-distribution-type"\s*:\s*"([^"]*)"', win)
     return {
@@ -41,8 +46,9 @@ def worker_facts(hap_path):
         "sha256": hashlib.sha256(wb).hexdigest(),
         "manifestSha256": mj["sha256"],
         "versionCode": mj["versionCode"],
-        "profileType": mt.group(1) if mt else "unknown",
-        "distributionType": md.group(1) if md else "",
+        "anchorFound": anchor_found,
+        "profileType": mt.group(1) if mt else None,
+        "distributionType": md.group(1) if md else None,
     }
 
 
@@ -55,6 +61,22 @@ for kind, fn in FILES.items():
     rec = {"file": fn, "bytes": os.path.getsize(p), "sha256": sha256_of(p)}
     if kind in ("release", "debug"):
         rec["embeddedWorker"] = worker_facts(p)
+    elif kind == "app":
+        # .app 里同样有一份 entry-default.hap（内嵌 worker），一并记录，
+        # 否则「市场包里的 worker 是不是 release/app_gallery」这件事无从核对
+        with zipfile.ZipFile(p) as za:
+            inner = [n for n in za.namelist() if n.endswith(".hap")]
+            if inner:
+                tmp_inner = os.path.join(REL_DIR, "_inner_".join("") + inner[0])
+                io.open(tmp_inner, "wb").write(za.read(inner[0]))
+                try:
+                    rec["embeddedWorker"] = worker_facts(tmp_inner)
+                    rec["innerHap"] = inner[0]
+                finally:
+                    try:
+                        os.remove(tmp_inner)
+                    except Exception:
+                        pass
     out["artifacts"][kind] = rec
     print("%-32s %9d B  sha256=%s" % (fn, rec["bytes"], rec["sha256"][:16]))
     if "embeddedWorker" in rec:
