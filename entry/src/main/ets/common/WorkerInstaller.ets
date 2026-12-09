@@ -4,7 +4,7 @@ import { fileIo as fs } from '@kit.CoreFileKit';
 import { Gateway } from './Gateway';
 import { ExecResult } from './Broker';
 import {
-  InstallPlan, InstallReject, InstallTarget, REJECT_PATH_INVALID, WorkerProfileFacts,
+  InstallPlan, InstallReject, InstallTarget, REJECT_PATH_INVALID, REJECT_TRUST_ROOT, WorkerProfileFacts,
   classifyReject, looksFailed, looksInstalled, planInstall, rejectMessage, scanProfile
 } from './InstallVerdict';
 import { RECEIPT_FILE, WORKER_MODULE, WORKER_RAW_HAP, WORKER_RAW_JSON, writeTextAtomic } from './BackgroundSpec';
@@ -545,48 +545,94 @@ export class WorkerInstaller {
         60000, MARK_INSTALL);
     };
     let attempts: number = 1;
-    let insOut: string = (await runInstall('')).out;
+    // [SP-FIX-CHANERR] 保留完整 ExecResult，不再只取 .out。
+    //
+    // Gateway.exec 在超时 / 断链 / 缺上下文时返回 { code: -1, out: '', err: 真实原因 }。
+    // 旧代码只取 out，于是「命令根本没送达」被折叠成一段空输出 —— 后面 classifyReject('')
+    // 得到 no_output，looksFailed('') 又是 false，最终落到
+    // 「安装命令已执行，但没查到…请确认调试签名」：既把没执行说成已执行，又把用户往签名上带。
+    // 通道是否正常，必须和「bm 回了什么」分开保存，报错时能各说各的。
+    let first: ExecResult = await runInstall('');
+    let insOut: string = first.out;
+    let chanErr: string = first.code === 0 ? '' : (first.err.length > 0 ? first.err : '（无错误详情，exit ' + first.code + '）');
     let verdict: InstallReject = classifyReject(insOut);
     // 唯一的重试方向：路径类拒绝（9568269）。签名类、分发类型类一律不重试。
     if (plan.retryOnPathError && verdict.kind === REJECT_PATH_INVALID && !looksInstalled(insOut)) {
       emit(pick('install', 89, '9568269 属文件权限/后缀问题 → 补 chmod 644 后原地重跑同一条命令'));
       attempts = 2;
-      insOut = (await runInstall('chmod 644 ' + target + '; ')).out;
+      first = await runInstall('chmod 644 ' + target + '; ');
+      insOut = first.out;
+      chanErr = first.code === 0 ? '' : (first.err.length > 0 ? first.err : '（无错误详情，exit ' + first.code + '）');
       verdict = classifyReject(insOut);
     }
-    // [SP-FIX-ECHO-LIE] 回显只用来分类失败原因，不用来宣布失败。
-    //
-    // 这里曾经只要 `badEcho && !okEcho` 就直接抛错，把下面那道 isInstalled()
-    // 复核挡在门外 —— 而复核本来是新逻辑里最可靠的一环（bm dump 查 entry_test +
-    // versionCode）。成功回显文案不是稳定契约：`install bundle successfully.` /
-    // 不带句号 / 混在告警后面，只要 OK_RE 没命中就会被判失败，
-    // 结果是「装成功却报失败」，还白删了一次码好的文件。
-    //
-    // 现在的顺序：回显可疑 → 先问系统（bm dump）→ 系统说装上了就继续走成功路径。
+    // 重试链的判据只看「有没有明确成功回显」；失败迹象留到重试全部结束再取一次
     const okEcho: boolean = looksInstalled(insOut);
-    const badEcho: boolean = looksFailed(insOut);
-    let installedNow: boolean = okEcho;
-    if (!okEcho && badEcho) {
-      emit(pick('verify', 92, '回显可疑，先向系统核实是否已装上'));
-      installedNow = await this.isInstalled(m.versionCode);
-      if (installedNow) {
-        console.info('[SP-INSTALL] 回显报失败但 bm dump 查到了 '
-          + WORKER_MODULE + ' v' + m.versionCode + '：以系统为准，继续走成功路径');
-      } else {
-        await this.sh('rm -f ' + target, 20000);
+
+    // [SP-FIX-UNKNOWN-PROFILE] profile 读不到时，给 debug 包留唯一一次定向复核。
+    //
+    // 为什么需要这一步：`planInstall` 在 facts.found=false 时按保守策略走裸装
+    // （判不出类型就不乱加 -d）。但 debug profile 的 pkcs7 里带 debug-info，
+    // 应用内 bm 默认按 release 规则验 → 必然 9568257，而该码 terminal=true。
+    // 于是「读不到 profile」从「可能盲试」变成了「直接失败」，debug 用户被卡死。
+    //
+    // 现在的补法严格由**错误码**驱动，不是穷举参数：
+    //   前提三条同时成立才补一次 —— ① profile 确实没读到 ② 恰好收到 9568257 ③ 回显没说装上了
+    //   动作只有一条：同一份包加 -d 再跑一次。不做 -u / -r / userId 之类的组合遍历。
+    // 收到 9568257 本身就说明「校验规则与 profile 类型很可能不匹配」，加 -d 是针对性反证，
+    // 而不是碰运气。跑完仍由下面那次 bm dump 裁决，不靠回显下结论。
+    if (!facts.found && verdict.kind === REJECT_TRUST_ROOT && !okEcho && chanErr.length === 0) {
+      emit(pick('install', 91, 'profile 未读出且收到 9568257 → 加 -d 定向复核一次'));
+      attempts = attempts + 1;
+      first = await Gateway.exec(
+        'ls -ln ' + target + ' 2>&1; bm install -p ' + target + ' -d; echo ' + MARK_INSTALL,
+        60000, MARK_INSTALL);
+      insOut = first.out;
+      chanErr = first.code === 0 ? '' : (first.err.length > 0 ? first.err : '（无错误详情，exit ' + first.code + '）');
+      verdict = classifyReject(insOut);
+    }
+    const okEcho2: boolean = looksInstalled(insOut);
+    const badEcho2: boolean = looksFailed(insOut);
+
+    // [SP-FIX-ONE-DUMP] 安装后**无条件**做且只做一次系统复核。
+    //
+    // 旧代码是「okEcho 为真 → installedNow = true → 跳过 bm dump」，与下面那句
+    // 「只有 bm dump 查到才算真的装上了」自相矛盾：成功回显文案不是稳定契约，
+    // 一旦某固件把成功和告警混排、或命令被截断后残留了半句回显，就会绕过唯一的**系统级**证据。
+    // 现在回显只用于分类原因，装机与否一律由 bm dump 裁决。一次复核，不是两次。
+    emit(pick('verify', 92, '向系统核实安装结果（回显仅作辅助）'));
+    const registered: boolean = await this.isInstalled(m.versionCode);
+    if (!registered) {
+      await this.sh('rm -f ' + target, 20000);
+      // 四类失败各说各话，不把一种伪装成另一种
+      if (chanErr.length > 0) {
+        throw new Error('安装命令未能确认送达：' + chanErr
+          + '\n· 做了什么：把 ' + m.sha256.substring(0, 12) + '（' + m.size + ' B）传到 ' + target
+          + '，执行 bm install 共 ' + attempts + ' 次；通道返回 code != 0'
+          + '\n· 为什么不行：网关/hdcd 通道在回执到达前中断，无法判断 bm install 到底有没有执行 —— '
+          + '这不是签名问题，也不是安装被拒'
+          + '\n· 该怎么办：先确认 /v1/ping 与 /v1/shell 可用（echo 1），再点一次「激活后台」；'
+          + '失败时把这段通道错误原文贴出来'
+          + (insOut.length > 0 ? ('\n· 设备侧残存回显：' + insOut.trim().slice(-200)) : ''));
+      }
+      if (verdict.classified && verdict.terminal) {
         throw new Error(rejectMessage(verdict, facts, tgt, target, attempts));
       }
-    }
-
-    // 安装后必须再确认一次：bm install 的退出码不可信，只有 bm dump 查到
-    // entry_test 且 versionCode 对得上，才算真的装上了。这一步不省。
-    // 上面已经确认过的话这里跳过，避免同一份 20 KB 的 dump 连查两遍。
-    if (!installedNow) {
-      emit(pick('verify', 94, '确认模块已注册'));
-      if (!await this.isInstalled(m.versionCode)) {
-        await this.sh('rm -f ' + target, 20000);
-        throw new Error('安装命令已执行，但没查到 ' + WORKER_MODULE + '；请确认调试签名与设备授权');
+      if (!badEcho2) {
+        // 通道正常、回显里既没有成功也没有明确失败、系统也查不到
+        throw new Error('安装无可信回执，且系统未登记 ' + WORKER_MODULE + '：'
+          + '通道正常（code=0）但 bm install 没有返回任何可判读内容'
+          + '\n· 做了什么：把 ' + m.sha256.substring(0, 12) + '（' + m.size + ' B）传到 ' + target
+          + '，执行 bm install 共 ' + attempts + ' 次，随后 bm dump 查不到 v' + m.versionCode
+          + '\n· 为什么不行：bm install 的输出为空或不可解析，无法归因；'
+          + '这与签名、分发类型都无直接关系'
+          + '\n· 该怎么办：手动执行一次 `bm install -p ' + target + '` 看真实回显，再把原文贴出来');
       }
+      throw new Error(rejectMessage(verdict, facts, tgt, target, attempts));
+    }
+    // 走到这里：系统已确认 entry_test 在册且 versionCode 对齐
+    if (!okEcho2) {
+      console.info('[SP-INSTALL] 回显未命中成功文案，但 bm dump 查到 '
+        + WORKER_MODULE + ' v' + m.versionCode + '：以系统为准，按成功处理');
     }
 
     // 临时文件即用即删。这一步没有折进上一条 bm dump：isInstalled 的返回语义就是

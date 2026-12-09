@@ -253,6 +253,15 @@ export const PROBE_FRESH_MS: number = 4000;
 export const PROBE_MIN_GAP_MS: number = 5000;
 /** 单次探测的连接/读取上限：本机回环，1.5 秒还不回就是真不回 */
 export const PROBE_TIMEOUT_MS: number = 1500;
+/**
+ * 单次探测的**总**超时（连接 + 发送 + 接收全部算在内）。
+ *
+ * 为什么必须有它：PROBE_TIMEOUT_MS 只作用于 connect() 和后面的读取等待，
+ * 而 sock.send() 本身没有超时参数 —— 一旦内核写缓冲不可用，探测会一直挂着，
+ * liveness() 永不返回，UI 只能停在旧结论上。各段超时之和不是上界。
+ * 本机回环正常应在 10ms 内完成，3500ms 已经是「明显不正常」的门槛。
+ */
+export const PROBE_TOTAL_MS: number = 3500;
 
 export const LIVE_FRESH: string = 'live';
 export const LIVE_HEARTBEAT_STALE: string = 'live-heartbeat-stale';
@@ -418,15 +427,18 @@ export function judgeLiveness(load: StatusLoad, probe: ProbeSnapshot,
     return l;
   }
   if (l.probeFresh && !probe.ok && probe.connected) {
-    // 握手成功、HTTP 不回 —— 这是「被冻结」唯一站得住的证据：
-    // 监听 socket 还在内核里（所以能 accept），但事件循环停了（所以没人回包）。
-    // 进程真被杀了的话 socket 会跟着消失，握手会直接 RST，落到下面那个分支。
+    // 握手成功、HTTP 不回 —— 这是「疑似冻结」的**一个**有力证据，但不是唯一解释。
+    // 支持它的观察是：进程被冻结时监听 socket 仍在内核里（能 accept），而事件循环停了
+    // （没人回包）；进程真的退出时 socket 会消失、握手被 RST（落到下面那个分支）。
+    // 但同样现象的其它解释还有：事件循环被长任务阻塞、HTTP 服务自身异常、调度饥饿、
+    // 端口被别的进程占用。**因此这里只标记 suspectedFreeze（疑似），不宣称结论。**
     l.state = LIVE_FROZEN;
     l.suspectedFreeze = true;
-    l.detail = '心跳停在 ' + ageText(age) + ' 前，TCP 到 127.0.0.1:' + probe.port
-      + ' 能握手但 HTTP 无响应（' + probe.detail + '）→ 进程还在、端口还占着，事件循环停了，'
-      + '符合系统冻结的特征'
-      + (st.serving === true ? '' : '（注意：状态里 serving 不是 true，但也可能只是那一笔没写成）');
+    l.detail = '心跳停在 ' + ageText(age) + ' 前；TCP 到 127.0.0.1:' + probe.port
+      + ' 可连接，但 HTTP 未按时回包（' + probe.detail + '）。'
+      + '可能是事件循环阻塞 / HTTP 服务异常 / 系统冻结 —— 无法仅凭此断定是冻结；'
+      + '点「停止」再「激活」可重来'
+      + (st.serving === true ? '' : '（注意：状态里 serving 不是 true，也可能只是那一笔没写成）');
     return l;
   }
   if (l.probeFresh && !probe.ok && !probe.connected) {

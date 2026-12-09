@@ -12,7 +12,7 @@ import { ExecResult, ProcessItem } from '../common/Broker';
 import { Gateway } from '../common/Gateway';
 import { LocalHdc } from '../common/LocalHdc';
 import { BackgroundHost } from '../common/BackgroundHost';
-import { BackgroundStatus, Liveness, StatusLoad } from '../common/BackgroundSpec';
+import { BackgroundStatus, isOnline, Liveness, StatusLoad } from '../common/BackgroundSpec';
 import { InstallProgress, WorkerManifest } from '../common/WorkerInstaller';
 import { display, window } from '@kit.ArkUI';
 
@@ -459,6 +459,11 @@ struct Index {
   }
 
   onPageShow(): void {
+    // [SP-FIX-DISPOSED-RESET] 防御性复位。正常路径下 aboutToDisappear 只随组件析构触发、
+    // 重建即新实例，disposed 自然为 false；但若哪条重建/复用路径让本实例在
+    // 「onPageShow 还会执行」的情况下被置过 true，判活更新会被静默截断、UI 停在旧值，
+    // 且没有任何提示 —— 这类失效最难查。复位成本为零，直接做掉。
+    this.disposed = false;
     this.startBgPoll();
     this.refreshBackground();
     this.reconcileKeepOnShow();
@@ -697,12 +702,15 @@ struct Index {
     //   3. liveness  —— 补一条证据：心跳停了但端口还能握手 = 进程在、被冻结；
     //                   握手被拒 = 进程真没了。这两件事旧版在界面上是同一句话。
     //
-    // liveness() 内部有 5 秒节流 + 9 秒保鲜 + 在途去重，只在「心跳过期且 running=true
+    // liveness() 内部有 5 秒节流 + 4 秒保鲜 + 在途去重，只在「心跳过期且 running=true
     // 且距上次探测 ≥5 秒」时才发一次本机 ping，所以按 1.5 秒轮询调它不会打爆任何东西。
-    this.bgStatus = host.status();
-    this.bgOnline = host.online();
+    // [SP-FIX-ONE-READ] 一次读盘，派生三个结论。
+    // 原实现 status() / online() / liveness() 各读一次文件，三份数据可能来自
+    // 三个不同版本（worker 每 2 秒覆盖写一次），界面就会自相矛盾。
+    const load: StatusLoad = host.statusLoad();
+    this.bgStatus = BackgroundHost.viewOf(load);
+    this.bgOnline = isOnline(this.bgStatus);
     // 读盘状态先行落地：状态文件坏了要让用户看见，而不是伪装成「离线」
-    const load: StatusLoad = host.lastStatusLoad();
     this.bgStatusIssue = load.ok() ? '' : load.detail;
     // [SP-FIX-LIVENESS-RACE] 结果必须带代次，防止旧结果覆盖新结果。
     //
@@ -712,7 +720,7 @@ struct Index {
     // 症状是徽章文案偶发跳回上一秒的值，很难复现更难排查。
     // 解法：每次发起递增 umer，落地时代次已变就整条丢弃。
     const seq: number = ++this.bgLiveSeq;
-    host.liveness().then((lv: Liveness) => {
+    host.liveness(load).then((lv: Liveness) => {
       if (seq !== this.bgLiveSeq || this.disposed) {
         return;
       }

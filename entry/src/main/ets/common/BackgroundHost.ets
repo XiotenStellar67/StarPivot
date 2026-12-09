@@ -7,7 +7,7 @@ import { Gateway } from './Gateway';
 import { InstallProgress, WorkerInstaller, WorkerManifest } from './WorkerInstaller';
 import {
   BackgroundStatus, Liveness, LOAD_BROKEN, LOAD_MISSING, LOAD_OK, LOAD_OVERSIZE, LOAD_UNREADABLE,
-  MAX_RUN_SECONDS, PROBE_MIN_GAP_MS, PROBE_TIMEOUT_MS, ProbeSnapshot, STATUS_FILE, STOP_FILE, StatusLoad,
+  MAX_RUN_SECONDS, PROBE_MIN_GAP_MS, PROBE_TIMEOUT_MS, PROBE_TOTAL_MS, ProbeSnapshot, STATUS_FILE, STATUS_MAX_BYTES, STOP_FILE, StatusLoad,
   WORKER_MODE, WORKER_MODULE, WORKER_RUNNER, isOnline, judgeLiveness, parseStatusRaw, removeQuietly,
   shouldProbe, writeTextAtomic
 } from './BackgroundSpec';
@@ -124,6 +124,32 @@ export class BackgroundHost {
       this.lastLoad = miss;
       return miss;
     }
+    // [SP-FIX-STAT-BEFORE-READ] 先 stat 再读，且用**字节数**判上限。
+    //
+    // 原实现是先 readTextSync 整份读进来、再在 parseStatusRaw 里比 raw.length：
+    //   · 文件若被写坏成几十 MB，内存先被吃掉，上限形同虚设；
+    //   · raw.length 是**字符数**，中文会少算 —— 按 UTF-8 一个汉字 3 字节，
+    //     60 KB 字符的状态文件实际近 180 KB 字节，字面上的 STATUS_MAX_BYTES 不成立。
+    // 正常状态文件不到 1 KB，所以这里读到异常大小时直接拒绝解析、根本不读内容。
+    let sizeBytes: number = 0;
+    try {
+      sizeBytes = fs.statSync(this.statusPath()).size;
+    } catch (e) {
+      const badStat: StatusLoad = new StatusLoad();
+      badStat.state = LOAD_UNREADABLE;
+      badStat.detail = '状态文件 stat 失败：' + (e as Error).message;
+      this.lastLoad = badStat;
+      return badStat;
+    }
+    if (sizeBytes > STATUS_MAX_BYTES) {
+      const over: StatusLoad = new StatusLoad();
+      over.state = LOAD_OVERSIZE;
+      over.bytes = sizeBytes;
+      over.detail = '状态文件 ' + sizeBytes + ' 字节，超过上限 ' + STATUS_MAX_BYTES
+        + '（被谁写坏了？）';
+      this.lastLoad = over;
+      return over;
+    }
     let raw: string = '';
     try {
       raw = fs.readTextSync(this.statusPath());
@@ -135,6 +161,8 @@ export class BackgroundHost {
       return unread;
     }
     const parsed: StatusLoad = parseStatusRaw(raw);
+    // parseStatusRaw 记的是字符数，这里统一覆写成**字节数**，与 STATUS_MAX_BYTES 同单位
+    parsed.bytes = sizeBytes;
     this.lastLoad = parsed;
     return parsed;
   }
@@ -147,7 +175,19 @@ export class BackgroundHost {
    * 也就是说「未知」不再伪装成「空状态」—— 想知道到底是哪一种，用 statusLoad()。
    */
   status(): BackgroundStatus {
-    const r: StatusLoad = this.statusLoad();
+    return BackgroundHost.viewOf(this.statusLoad());
+  }
+
+  /**
+   * 把 StatusLoad 转成调用方要的 BackgroundStatus。
+   *
+   * [SP-FIX-ONE-READ] 抽成静态方法是为了让界面**一次读盘算三个结论**：
+   * Index 同时要 status / online / liveness，原来各读一遍盘，
+   * 三份数据可能来自三个不同的状态版本（worker 每 2 秒覆盖写一次）。
+   * 现在界面先 statusLoad() 拿一份，再用这个函数派生 status、用 isOnline 派生 online、
+   * 把同一份 load 传给 liveness()。
+   */
+  static viewOf(r: StatusLoad): BackgroundStatus {
     if (r.ok() && r.status !== null) {
       return r.status;
     }
@@ -184,8 +224,12 @@ export class BackgroundHost {
    * Gateway.exec 会排到 hdcd 会话后面，通道一忙就永不到期；而这里要的
    * 恰恰是「此刻有没有人在回包」这个独立信号。
    */
-  async liveness(): Promise<Liveness> {
-    const load: StatusLoad = this.statusLoad();
+  async liveness(loadIn?: StatusLoad): Promise<Liveness> {
+    // [SP-FIX-ONE-READ] 允许调用方把刚读到的那一份传进来。
+    // 界面每 1.5 秒要同时拿 status / online / liveness，原实现各读一次盘，
+    // 三次读到的可能不是同一个状态版本（worker 正在 2 秒一次覆盖写）。
+    // 传进来就能保证这一轮 UI 用的是**同一份**心跳快照。
+    const load: StatusLoad = (loadIn !== undefined && loadIn !== null) ? loadIn : this.statusLoad();
     const now: number = Date.now();
     const st: BackgroundStatus | null = load.ok() ? load.status : null;
     if (shouldProbe(st, this.probe, this.probeStartAt, now) && !this.probeInFlight) {
@@ -227,22 +271,64 @@ export class BackgroundHost {
     const p: ProbeSnapshot = new ProbeSnapshot();
     p.done = true;
     p.port = port;
-    p.at = Date.now();
-    // [SP-FIX-PROBE-IDENTITY] 记下这次探测面对的是哪一个心跳。
-    // 心跳之后又更新过 → 这张快照作废（judgeLiveness / shouldProbe 都按它判）。
+    // [SP-FIX-PROBE-CLOCK] at 必须记**完成时刻**，不能记开始时刻。
+    //
+    // 原实现 `p.at = Date.now()` 放在 connect 之前，而一次探测最坏要经历
+    // connect 超时 1.5s + 收发 1.5s ≈ 3s。于是判断「快照还新鲜吗」时用的是开始时间：
+    // 探测刚回来就已经「过期 3 秒」，只剩 1 秒有效期；而 PROBE_MIN_GAP_MS 是从
+    // probeStartAt（开始时刻）起算的 5 秒节流 —— 中间那一段既不能复用旧快照、
+    // 又不允许发起新探测，形成空窗期。若每次探测都接近 3s，这个空窗会反复出现，
+    // 让 LIVE_FROZEN 很难落到 UI 上。
+    // 现在 at 在函数返回前统一写完成时刻；节流仍由 probeStartAt 负责，两者分工明确。
     p.heartbeatAt = heartbeatAt;
     const t0: number = Date.now();
+    const finish = (): ProbeSnapshot => {
+      p.at = Date.now();
+      p.costMs = p.at - t0;
+      return p;
+    };
     if (!(port > 0) || port > 65535) {
       p.detail = '端口不合法：' + port;
-      return p;
+      return finish();
     }
+    // [SP-FIX-PROBE-DEADLINE] 给整个探测加一道总超时。
+    //
+    // 各段超时之和不是上界：connect 有自己的 timeout，
+    // 但下面的 sock.send() **没有任何超时参数**，一旦内核缓冲不可写就会一直挂着，
+    // 于是 liveness() 永不返回、UI 的 fire-and-forget 永远等不到结果。
+    // 这里用 Promise.race 兜住整体，超时即返回「未完成」快照 —— 判不出就说不清，
+    // 绝不把「探测没跑完」当成「进程已死」。
+    const work: Promise<ProbeSnapshot> = BackgroundHost.probeBody(p, port, t0);
+    const deadline: Promise<ProbeSnapshot> = new Promise<ProbeSnapshot>((resolve: (v: ProbeSnapshot) => void) => {
+      setTimeout(() => {
+        const to: ProbeSnapshot = new ProbeSnapshot();
+        to.done = true;
+        to.port = port;
+        to.heartbeatAt = heartbeatAt;
+        to.connected = p.connected;
+        to.at = Date.now();
+        to.costMs = to.at - t0;
+        to.detail = '探测总超时（' + PROBE_TOTAL_MS + ' ms）：连接已' +
+          (p.connected ? '建立' : '未建立') + '，未能得出结论';
+        resolve(to);
+      }, PROBE_TOTAL_MS);
+    });
+    return await Promise.race([work, deadline]);
+  }
+
+  /** 探测主体：连、发、收。异常与超时都在这里收口，最终由 pingPort 的 finish/race 定稿 */
+  private static async probeBody(p: ProbeSnapshot, port: number, t0: number): Promise<ProbeSnapshot> {
+    const finish = (): ProbeSnapshot => {
+      p.at = Date.now();
+      p.costMs = p.at - t0;
+      return p;
+    };
     let tcp: socket.TCPSocket | null = null;
     try {
       tcp = socket.constructTCPSocketInstance();
     } catch (e) {
       p.detail = '建 socket 失败：' + (e as Error).message;
-      p.costMs = Date.now() - t0;
-      return p;
+      return finish();
     }
     const sock: socket.TCPSocket = tcp;
     let answered: boolean = false;
@@ -254,13 +340,15 @@ export class BackgroundHost {
       p.connected = true;
     } catch (e) {
       p.connected = false;
-      p.detail = '握手失败（端口已释放，进程多半已退出）：' + (e as Error).message;
-      p.costMs = Date.now() - t0;
+      // 措辞收窄：握手失败只说明「此刻这个端口连不上」，不等于进程已退出。
+      // 端口可能是陈旧值、服务可能正在重启、也可能被别的进程占用后释放。
+      p.detail = 'TCP 握手失败：' + (e as Error).message
+        + '（可能原因：未在监听 / 正在重启 / 端口已失效 / 被其它进程短暂占用）';
       try {
         sock.close().catch(() => {});
       } catch (e2) {
       }
-      return p;
+      return finish();
     }
     // 回调必须在 connect 成功之后挂：TCPSocket 在 connect 时会重置监听器表，
     // 先挂的回调会被覆盖，收到的帧全部丢失（LocalHdc.makeSocket 里踩过同一个坑）。
@@ -294,11 +382,12 @@ export class BackgroundHost {
     } catch (e) {
     }
     p.ok = answered;
-    p.costMs = Date.now() - t0;
     if (!answered && p.detail.length === 0) {
-      p.detail = '握手成功但 ' + PROBE_TIMEOUT_MS + ' ms 内没有 HTTP 回包';
+      // 措辞收窄：只能陈述「可连接但未按时回包」，不能断言事件循环冻结。
+      p.detail = 'TCP 可连接，但 ' + PROBE_TIMEOUT_MS + ' ms 内没有 HTTP 回包'
+        + '（疑似事件循环阻塞 / HTTP 服务异常 / 调度饥饿；也可能是港口被其它进程占用）';
     }
-    return p;
+    return finish();
   }
 
   manifest(): Promise<WorkerManifest> {

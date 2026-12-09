@@ -205,15 +205,29 @@ export function classifyReject(out: string): InstallReject {
   // "not trusted app source" 或 "fail to verify pkcs7 file"），就一律落进
   // classified=false 的「未识别」，明明规则表里写了文本特征却用不上。
   //
-  // 现在：第一遍只按码精确匹配；一个都没中再走第二遍按文本特征兜底。
-  // 顺序保证「有码时以码为准」，文本只是没有码时的退路。
+  // 第一遍：按码匹配，并且**取出现位置最靠后的那个已识别码**。
+  //   bm install 在失败时可能先后输出多个码（例如先 9568257 再 9568269），
+  //   终局结论通常在输出的最后 —— 取第一个会把「最终的失败原因」误报成中间阶段的原因。
+  //   这里用 lastIndexOf 直接比位置，语义是「最后出现的已识别码赢」，不需要维护正则游标。
+  let bestRule: RejectRule | null = null;
+  let bestAt: number = -1;
   for (let i = 0; i < INSTALL_REJECT_RULES.length; i++) {
     const rule: RejectRule = INSTALL_REJECT_RULES[i];
-    if (rule.code.length > 0 && r.code === rule.code) {
-      applyRule(r, rule);
-      return r;
+    if (rule.code.length === 0) {
+      continue;
+    }
+    const at: number = r.raw.lastIndexOf(rule.code);
+    if (at > bestAt) {
+      bestAt = at;
+      bestRule = rule;
     }
   }
+  if (bestRule !== null) {
+    r.code = bestRule.code;
+    applyRule(r, bestRule);
+    return r;
+  }
+  // 第二遍：没有任何已识别码 → 按文本特征兜底（无码或未知码时才走到这里）
   for (let j = 0; j < INSTALL_REJECT_RULES.length; j++) {
     const byText: RejectRule = INSTALL_REJECT_RULES[j];
     if (byText.text.test(r.raw)) {
