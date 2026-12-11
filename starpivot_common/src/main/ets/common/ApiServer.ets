@@ -5,6 +5,8 @@ import { bundleManager, common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { ExecResult, HealthInfo, ProcessItem } from './Broker';
 import { Gateway } from './Gateway';
+// 令牌强度判据与共享库其它契约同源，避免 ApiServer 自己写一套
+import { isStrongToken, TOKEN_WEAK_MSG } from './BackgroundSpec';
 
 /**
  * 星zuku 本地 API 网关。
@@ -112,6 +114,10 @@ export class ApiServer {
   private stopEpoch: number = 0;
   /** 已服务的请求数（含失败），后台页与心跳用它报「这次会话干了多少活」 */
   served: number = 0;
+  /** [SP-FIX-DT-PROGRESS] 累计传输字节（请求体 + 响应体）。
+   *  dataTransfer 长时任务要求 10 分钟内至少更新一次进度，
+   *  这个值就是「真实传输了多少」的依据，不靠时间推算。 */
+  transferredBytes: number = 0;
   /** [SP-FIX-KA-ISOLATE] 当前在途（已进入队列开始执行）的请求数，供热点保活判断能否安全 ping */
   inFlight: number = 0;
   /** /v1/shell 开关，默认关：这条端点等于把 shell 借给任何拿到令牌的本机应用 */
@@ -120,6 +126,19 @@ export class ApiServer {
   private listenAll: boolean = false;
   private ctx: common.Context | null = null;
   private keepAliveMode: string = '';
+  /**
+   * [SP-FIX-HANDOVER] 跨进程接管端口的模式。
+   *
+   * 主界面把 18790 让给后台 worker 时，内核侧的释放与 worker 的 listen 之间
+   * 有几十到几百毫秒的抖动，而且 worker 是新进程 → hadOwnSrv 恒为 false →
+   * 原来的 maxInUseRetries=0 让它在第一次 EADDRINUSE 就放弃。
+   * 打开这个标志后给它几次短重试，专门吞掉交接抖动。
+   */
+  private handover: boolean = false;
+
+  setHandover(on: boolean): void {
+    this.handover = on;
+  }
 
   setContext(ctx: common.Context): void {
     this.ctx = ctx;
@@ -172,6 +191,19 @@ export class ApiServer {
   }
 
   async start(port: number, token: string, listenAll?: boolean): Promise<void> {
+    // [SP-FIX-TOKEN] fail-closed：弱令牌绝不允许对外监听。
+    //
+    // 这里是整个网关唯一必须经过的启动闸门（前台 start 与 worker start 都走它），
+    // 所以把强度校验放在这里，等于给「任何路径拿到的任何令牌」都过一遍筛子：
+    //   · 空令牌 / 短令牌 / 历史硬编码兜底值 → 直接抛错，socket 根本不 bind；
+    //   · listenAll(0.0.0.0) 因此天然要求强令牌 —— 不需要再单独判一次，
+    //     少一个判据就少一处会漂移的地方。
+    // 历史上这条路径是「先 bind 再逐请求比对」，一旦令牌是公开常量，
+    // 等于零鉴权。
+    if (!isStrongToken(token)) {
+      this.logger('拒绝启动：' + TOKEN_WEAK_MSG + '（len=' + token.length + '）');
+      throw new Error(TOKEN_WEAK_MSG);
+    }
     // [SP-FIX-EPOCH-V2] 入口即采代际。
     // 若在等待在途任务期间外部调了 stop()，本次调用必须一并中止 ——
     // 旧实现 catch 吞掉「已中止」后继续发起新 startInternal，等于把刚停掉的网关复活。
@@ -248,7 +280,7 @@ export class ApiServer {
 
     let boundSrv: socket.TCPSocketServer | null = null;
     let lastErrMsg: string = '未知原因';
-    const maxInUseRetries: number = hadOwnSrv ? 3 : 0;
+    const maxInUseRetries: number = hadOwnSrv ? 3 : (this.handover ? 6 : 0);
     for (let i = 0; i < 8; i++) {
       if (this.stopEpoch !== myEpoch) {
         throw new Error('网关启动过程中收到停止请求，已中止');
@@ -452,6 +484,7 @@ export class ApiServer {
       }
       buf.set(chunk, bufLen);
       bufLen += chunk.length;
+      this.transferredBytes += chunk.length;
       if (headEnd < 0) {
         for (let i = 0; i + 3 < bufLen; i++) {
           if (buf[i] === 0x0D && buf[i + 1] === 0x0A &&
@@ -586,9 +619,19 @@ export class ApiServer {
       return;
     }
     if (method !== 'OPTIONS' && path === '/v1/ping') {
-      const alive: boolean = Gateway.isQuickAlive();
-      this.reply(client, 200, '{"ok":true,"service":"starpivot","version":"' + this.ver() +
-        '","port":' + this.port + ',"broker":' + (alive ? 'true' : 'false') + ',"keepAlive":"' + this.keepAliveMode + '"}');
+      // [SP-FIX-PING-EXPOSE] 只监听 127.0.0.1 时，能连上来的只可能是本机进程，
+      // version/port/broker/keepAlive 是本机工具链的成文契约（README、接口文档、
+      // 一堆诊断脚本都靠 broker 判活），照旧全量返回。
+      // 一旦用户开了「局域网/容器访问」(listenAll=true)，未认证的探测就来自同网段
+      // 任意设备 —— 这时只回服务名，其余字段要么带令牌、要么不给。
+      // 这样既不破坏本机契约，也不把版本/端口/后台状态白送给局域网。
+      if (!this.listenAll || token === this.token) {
+        const alive: boolean = Gateway.isQuickAlive();
+        this.reply(client, 200, '{"ok":true,"service":"starpivot","version":"' + this.ver() +
+          '","port":' + this.port + ',"broker":' + (alive ? 'true' : 'false') + ',"keepAlive":"' + this.keepAliveMode + '"}');
+      } else {
+        this.reply(client, 200, '{"ok":true,"service":"starpivot"}');
+      }
       return;
     }
     if (this.pending >= 4) {
@@ -681,6 +724,7 @@ export class ApiServer {
       'Connection: close\r\n\r\n';
     const headBytes: Uint8Array = this.textEncoder.encodeInto(headStr);
     const all: Uint8Array = new Uint8Array(headBytes.length + bodyBytes.length);
+    this.transferredBytes += headBytes.length + bodyBytes.length;
     all.set(headBytes, 0);
     all.set(bodyBytes, headBytes.length);
     const CHUNK: number = 16 * 1024;

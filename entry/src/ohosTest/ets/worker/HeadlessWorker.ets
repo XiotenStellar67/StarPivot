@@ -3,15 +3,15 @@ import { preferences } from '@kit.ArkData';
 import { common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
-import { ApiServer } from '../../../main/ets/common/ApiServer';
-import { ExecResult } from '../../../main/ets/common/Broker';
-import { Gateway } from '../../../main/ets/common/Gateway';
-import { LocalHdc } from '../../../main/ets/common/LocalHdc';
-import { HotspotKeepAlive, HotspotStats } from '../../../main/ets/common/HotspotKeepAlive';
+import { ApiServer } from 'starpivot_common';
+import { ExecResult } from 'starpivot_common';
+import { Gateway } from 'starpivot_common';
+import { LocalHdc } from 'starpivot_common';
+import { HotspotKeepAlive, HotspotStats } from 'starpivot_common';
 import {
   BackgroundStatus, HEARTBEAT_MS, MAX_RUN_SECONDS, STATUS_FILE, STOP_FILE, writeTextAtomic,
-  ApiConfig, API_CONFIG_FILE
-} from '../../../main/ets/common/BackgroundSpec';
+  ApiConfig, API_CONFIG_FILE, isStrongToken
+} from 'starpivot_common';
 
 /**
  * HeadlessWorker —— 真正在后台干活的进程体。
@@ -298,9 +298,12 @@ class HeadlessWorker {
       this.saveStatus();
       return;
     }
-    if (token.length < 12) {
+    // [SP-FIX-TOKEN] 判据与 ApiServer.start() 的闸门保持同一套（isStrongToken），
+    // 否则会出现「这里放行、那里抛错」的割裂：比如历史硬编码兜底值有 23 个字符，
+    // 旧的 length < 12 判据会放行，然后被 ApiServer 拒绝，报错信息看着像端口问题。
+    if (!isStrongToken(token)) {
       this.status.state = 'waiting';
-      this.status.message = '本机令牌尚未生成，先打开一次主界面再激活';
+      this.status.message = '本机令牌尚未生成或强度不足，先打开一次主界面再激活';
       this.saveStatus();
       return;
     }

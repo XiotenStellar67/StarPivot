@@ -21,6 +21,11 @@ signing/
 tools/probe-profile.py
 release/_sign-probe/
 release/*.hap
+release/*.app
+
+# hvigor 每次构建按 buildMode 生成的模块版本桩（内容含 BUILD_MODE_NAME='debug'）
+# 提交它会让 release 构建读到 debug 桩，且每次构建都产生无意义的 diff
+BuildProfile.ets
 
 # 日志、临时文件与 AI 审查中间报告
 *.log

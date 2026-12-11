@@ -254,9 +254,11 @@ export class HistoryRecorder {
       appendEventRaw(this.path, e);
       this.lastKind = e.kind;
       this.lastAt = now;
-      // 收缩：只在行数明显超过上限时做，所以一天至多几次
+      // 收缩：只在行数明显超过上限时做，所以一天至多几次。
+      // force=true：即使文件超 512KB 也要读出来，否则 load() 返回
+      // badLines=-1，收缩条件恒假，文件会持续膨胀。
       if (this.countLines() > MAX_HISTORY + TRIM_SLACK) {
-        const load: HistoryLoad = this.load();
+        const load: HistoryLoad = this.load(true);
         if (load.badLines >= 0) {
           writeHistoryAtomic(this.path, trimEvents(load.events));
         }
@@ -266,14 +268,17 @@ export class HistoryRecorder {
     }
   }
 
-  /** 读整份。与状态文件同一纪律：先按字节判上限，再决定读不读 */
-  load(): HistoryLoad {
+  /** 读整份。与状态文件同一纪律：先按字节判上限，再决定读不读。
+   *  [SP-FIX-HIST-TRIM] force=true 时忽略 512KB 上限直接读，用于收缩：
+   *  否则文件一旦超限，load() 返回 badLines=-1，record() 的收缩条件
+   *  `badLines >= 0` 恒为假，文件会持续膨胀、永远缩不下来。 */
+  load(force: boolean = false): HistoryLoad {
     try {
       if (!fs.accessSync(this.path)) {
         return new HistoryLoad();
       }
       const size: number = fs.statSync(this.path).size;
-      if (size > MAX_FILE_BYTES) {
+      if (!force && size > MAX_FILE_BYTES) {
         const big: HistoryLoad = new HistoryLoad();
         big.badLines = -1;
         big.bytes = size;

@@ -19,6 +19,12 @@
     ]
   },
   "modules": [
+    // [SP-FIX-HAR] 公共代码静态库。entry 与 entry_worker 共用，
+    // 取代此前 worker 跨模块相对导入 entry 源码的（不受支持的）做法。
+    {
+      "name": "starpivot_common",
+      "srcPath": "./starpivot_common"
+    },
     {
       "name": "entry",
       "srcPath": "./entry",

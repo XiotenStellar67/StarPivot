@@ -261,16 +261,93 @@ try:
                     modes.extend(a.get('backgroundModes', []))
                 chk('dataTransfer' in modes,
                     'WorkerAbility backgroundModes 含 dataTransfer（%s）' % modes)
+                # [SP-FIX-VERIFY-EXPORTED] aa start 拉不起 exported:false 的 Ability
+                # （会报 10103001），worker 必须显式导出，否则后台根本起不来。
+                wabils = wmod.get('abilities', [])
+                wexp = None
+                for a in wabils:
+                    if a.get('name') == 'WorkerAbility':
+                        wexp = a.get('exported')
+                chk(wexp is True,
+                    'WorkerAbility exported=%s（aa start 要求 true）' % wexp)
                 if 'ets/modules.abc' in wz.namelist():
                     wabc = wz.read('ets/modules.abc')
                     chk(b'dataTransfer' in wabc,
                         'entry_worker abc 引用了 dataTransfer')
+                    # dataTransfer 超过 10 分钟不更新进度会被系统撤回，
+                    # 所以进度更新 API 必须真的被编进产物，不能只写在注释里。
+                    chk(b'updateDataTransferProgress' in wabc,
+                        'entry_worker abc 调用了 updateDataTransferProgress（进度心跳）')
+                    chk('进度心跳 #'.encode('utf-8') in wabc,
+                        'entry_worker abc 含进度心跳日志（证明定时器代码在产物内）')
                     chk(b'TestKit' not in wabc,
                         'entry_worker abc 无 TestKit 依赖（已脱离测试框架）')
                     chk(b'Driver' not in wabc,
                         'entry_worker abc 无 Driver 依赖（不再靠 uitest 会话）')
 except Exception as e:
     chk(False, 'entry_worker 校验异常：%s' % e)
+
+# ── [SP-FIX-VERIFY-HAR] 公共代码 HAR 化 + 构建脚本完整性 ────────────────────
+# 这两项都是「产物看起来对、其实下一次打包就翻车」的类型，必须在源码层拦。
+print()
+print('=== 源码结构（公共库 HAR / 构建脚本）===')
+try:
+    import re as _re
+
+    HAR_DIR = os.path.join(ROOT, 'starpivot_common')
+    HAR_COMMON = os.path.join(HAR_DIR, 'src', 'main', 'ets', 'common')
+    SHARED = ['ApiServer.ets', 'Broker.ets', 'Gateway.ets',
+              'LocalHdc.ets', 'HotspotKeepAlive.ets', 'BackgroundSpec.ets']
+
+    chk(os.path.isdir(HAR_DIR), '存在公共库模块 starpivot_common/')
+    chk(os.path.exists(os.path.join(HAR_DIR, 'Index.ets')),
+        'starpivot_common 有 Index.ets 出口')
+    for f in SHARED:
+        chk(os.path.exists(os.path.join(HAR_COMMON, f)),
+            '公共库内含 %s' % f)
+        chk(not os.path.exists(os.path.join(ROOT, 'entry', 'src', 'main', 'ets', 'common', f)),
+            '%s 已从 entry 移出（避免两份拷贝漂移）' % f)
+
+    for mod in ['entry', 'entry_worker']:
+        op = os.path.join(ROOT, mod, 'oh-package.json5')
+        raw = io.open(op, encoding='utf-8').read()
+        chk('"starpivot_common"' in raw, '%s 依赖 starpivot_common' % mod)
+
+    # 跨模块相对导入是 ArkTS 明令不支持的用法，扫一遍确认没有复活
+    BAD = _re.compile(r"from\s+'(?:\.\./)+(?:[^']*/)?(?:%s)'"
+                      % '|'.join(f[:-4] for f in SHARED))
+    bad_hits = []
+    for mod in ['entry', 'entry_worker']:
+        base = os.path.join(ROOT, mod, 'src')
+        for dp, dn, fn in os.walk(base):
+            for f in fn:
+                if not f.endswith('.ets'):
+                    continue
+                p = os.path.join(dp, f)
+                if BAD.search(io.open(p, encoding='utf-8').read()):
+                    bad_hits.append(os.path.relpath(p, ROOT))
+    chk(not bad_hits,
+        '没有跨模块相对导入残留%s' % ('' if not bad_hits else '（%s）' % bad_hits))
+
+    # build.ps1 曾经只构建 entry，导致 .app 里根本没有 worker
+    bp = os.path.join(ROOT, 'build.ps1')
+    braw = io.open(bp, encoding='utf-8').read()
+    chk('entry_worker@default' in braw,
+        'build.ps1 显式构建 entry_worker@default（否则 .app 无 worker）')
+    chk('assembleApp' in braw or 'entry_worker@default' in braw,
+        'build.ps1 会组装 .app 或至少构建两个模块')
+
+    # 源码层面的 exported 也必须为 true，别等打完包才发现 aa start 起不来
+    wmj = os.path.join(ROOT, 'entry_worker', 'src', 'main', 'module.json5')
+    wraw = io.open(wmj, encoding='utf-8').read()
+    # 先剥掉 // 注释：module.json5 里 name 和 exported 之间隔着好几行中文注释，
+    # 直接按距离匹配会漏（这里踩过一次）。
+    wclean = '\n'.join(l.split('//')[0] for l in wraw.splitlines())
+    m = _re.search(r'"name"\s*:\s*"WorkerAbility"[\s\S]{0,2000}?"exported"\s*:\s*(true|false)', wclean)
+    chk(m is not None and m.group(1) == 'true',
+        'entry_worker 源码 WorkerAbility exported=%s' % (m.group(1) if m else '未声明'))
+except Exception as e:
+    chk(False, '源码结构校验异常：%s' % e)
 
 print()
 if fails:

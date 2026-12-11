@@ -239,21 +239,50 @@ export class Gateway {
   }
 
   static async exec(cmd: string, timeout: number = 20000, endMark: string = ''): Promise<ExecResult> {
+    // [SP-FIX-ZERO-OUTPUT-V2] 哨兵只在**本机**通道补。
+    //
+    // 根因：LocalHdc.rawExec 的半死判据是「一帧都没收到 + 静默超过 10 秒」。
+    // 零输出命令（aa force-stop / rm -f / printf >> / base64 -d >）永远不出帧 →
+    // 被误判会话半死 → 断连 → 重连后**把同一条命令再跑一遍**（白等 20 秒 + >> 写坏文件）。
+    //
+    // 为什么不能顺手给 PC 通道也补：
+//   · broker 侧用 shell 的退出状态码，末尾多一条 echo 会把退出码洗成 0；
+    //   · 以 & 结尾的命令拼上 '; echo' 在 sh 下是语法错误；
+    //   · 以 # 注释结尾的命令会把哨兵吞掉。
+    // 所以 PC 通道原样返回，保留真实退出码与语义。
     const ch: string = await Gateway.resolve(false);
     if (ch === 'pc') {
       const r: ExecResult = await Broker.exec(cmd, timeout);
       if (r.code !== -1) {
-        return r;
+        // 调用方自带 endMark（例如 launchCommand 的 SP_SCHEDULED）时，
+        // PC 通道不会像本机那样在哨兵处截断，这里替它截掉，保持两条通道一致。
+        // 注意：自动补的哨兵不走这条分支 —— 那是本机专属，不能给 PC 拼 echo。
+        return endMark.length > 0 ? Gateway.stripMark(r, endMark) : r;
       }
       Gateway.modDropToLocal();
     }
+    // [SP-FIX-RAND-MARK] 自动哨兵每次随机：固定串一旦出现在命令输出里
+    // （读文件、hilog、shell 回显都会），indexOf 就会在那里腰斩。
+    // 调用方自带 endMark 的保持原样，不动它的语义。
+    const mark: string = endMark.length > 0
+      ? endMark
+      : ('@@SPEND' + Math.floor(Math.random() * 1000000000) + '@@');
+    // [SP-FIX-ECHO-MARK] 设备侧 shell 会把命令**回显**回来（pty），而哨兵字面量
+    // 就写在命令里 —— 回显那一份会先被 indexOf 命中，真实输出被腰斩。
+    // 实测：bm dump 的输出变成了「命令本身」，随包模块被误判「不在册」。
+    // 解法：命令里把哨兵拆成两段相邻字符串 —— shell 执行时拼成同一个串输出，
+    // 回显里出现的却是 @@SP""END<id>@@，不构成连续匹配。
+    const echoExpr: string = (endMark.length > 0)
+      ? ('echo ' + mark)
+      : ('echo "@@SP""' + mark.substring(4) + '"');
+    const useCmd: string = endMark.length > 0 ? cmd : (cmd + '\n' + echoExpr);
     const ctx: common.Context | null = Gateway.context();
     if (ctx === null) {
       const fail: ExecResult = { code: -1, out: '', err: '缺少上下文' };
       return fail;
     }
     try {
-      const out: string = await LocalHdc.exec(ctx, cmd, timeout, endMark);
+      const out: string = await LocalHdc.exec(ctx, useCmd, timeout, mark);
       const ok: ExecResult = { code: 0, out: out, err: '' };
       return ok;
     } catch (e) {
@@ -264,7 +293,7 @@ export class Gateway {
     }
   }
 
-  /** 大输出命令统一带结束标记：收到哨兵就立刻返回，不靠空闲窗口猜，避免白等与截断 */
+  /** 大输出命令统一带结束标记：收到哨兵就立刻返回，不靠空闲窗口猜 */
   static async execMarked(cmd: string, timeout: number = 20000): Promise<ExecResult> {
     let c: string = cmd.trim();
     while (c.endsWith(';')) {
@@ -277,9 +306,10 @@ export class Gateway {
       const empty: ExecResult = { code: 0, out: '', err: '' };
       return empty;
     }
-    // 本机 hdcd 用换行分隔哨兵，避免命令末尾的 `# 注释` 或异常分号吞掉 @@SPEND@@；PC broker 仍保留 `; `
-    const sep: string = Gateway.active === 'pc' ? '; ' : '\n';
-    return await Gateway.exec(c + sep + 'echo' + sep + 'echo @@SPEND@@', timeout, '@@SPEND@@');
+    // [SP-FIX-ZERO-OUTPUT-V2] 哨兵与分隔符统一由 exec() 决定，这里不再拼：
+    // 额外插入一条裸 echo 会让零输出命令的 out 从 '' 变成 '\n'，
+    // 从而骗过调用方的 out.length > 0 判断（空日志文件会被当成有内容）。
+    return await Gateway.exec(c, timeout);
   }
 
   private static modDropToLocal(): void {
@@ -287,6 +317,20 @@ export class Gateway {
       Gateway.active = 'local';
     }
   }
+
+  /** 在调用方给定的哨兵处截断（仅 PC 通道需要；本机通道由 LocalHdc 负责） */
+  private static stripMark(r: ExecResult, endMark: string): ExecResult {
+    if (endMark.length === 0) {
+      return r;
+    }
+    const i: number = r.out.indexOf(endMark);
+    if (i < 0) {
+      return r;
+    }
+    const ok: ExecResult = { code: r.code, out: r.out.substring(0, i), err: r.err };
+    return ok;
+  }
+
 
   // ---------- 能力封装（与 Broker 同名，UI 无感切换） ----------
 
@@ -522,7 +566,9 @@ export class Gateway {
     const qTmp: string = Gateway.q(tmp);
     const qRemote: string = Gateway.q(remotePath);
     await Gateway.exec('rm -f ' + qTmp, 15000);
-    const chunk: number = 3000;
+    // [SP-FIX-CHUNK] 3000 太小：传 1MB 要 350 次 shell 往返。
+    // 本机 shell 的单条命令长度上限远高于 8KB，8000 与 WorkerInstaller 的分片对齐。
+    const chunk: number = 8000;
     for (let i = 0; i < b64.length; i += chunk) {
       const piece: string = b64.substring(i, Math.min(i + chunk, b64.length));
       const r: ExecResult = await Gateway.exec('printf %s ' + Gateway.q(piece) + ' >> ' + qTmp, 20000);

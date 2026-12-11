@@ -31,8 +31,11 @@
         "description": "$string:worker_desc",
         "icon": "$media:appicon_pivot",
         "label": "$string:worker_label",
-        // 不导出：只允许本应用（及 shell 的 aa start）拉起，不对第三方开放
-        "exported": false,
+        // 导出：`aa start` 由 shell(uid=2000) 拉起，而 shell 只能拉起 exported 的
+        // Ability —— exported:false 会被系统可见性校验直接拦下（错误码 10103001），
+        // WorkerAbility 根本不会进入 onCreate。
+        // 本 Ability 无窗口、不提供任何 UI，导出只是允许 shell 拉起，无安全暴露面。
+        "exported": true,
         "startWindowIcon": "$media:appicon_pivot",
         "startWindowBackground": "$color:start_window_background",
         // 无 UI：不在任务栈里显示卡片，但仍是合法 UIAbility，

@@ -1,13 +1,13 @@
 import { common, bundleManager } from '@kit.AbilityKit';
 import { util } from '@kit.ArkTS';
 import { fileIo as fs } from '@kit.CoreFileKit';
-import { Gateway } from './Gateway';
-import { ExecResult } from './Broker';
+import { Gateway } from 'starpivot_common';
+import { ExecResult } from 'starpivot_common';
 import {
   InstallPlan, InstallReject, InstallTarget, REJECT_PATH_INVALID, REJECT_TRUST_ROOT, WorkerProfileFacts,
   classifyReject, looksFailed, looksInstalled, planInstall, rejectMessage, scanProfile
 } from './InstallVerdict';
-import {BUNDLED_MODULE, USE_BUNDLED_WORKER,  RECEIPT_FILE, WORKER_MODULE, WORKER_RAW_HAP, WORKER_RAW_JSON, writeTextAtomic } from './BackgroundSpec';
+import {BUNDLED_MODULE, USE_BUNDLED_WORKER,  RECEIPT_FILE, WORKER_MODULE, WORKER_RAW_HAP, WORKER_RAW_JSON, writeTextAtomic } from 'starpivot_common';
 
 /**
  * WorkerInstaller —— 把内嵌在 rawfile 里的工作模块装到本机。
@@ -232,6 +232,10 @@ export class WorkerInstaller {
     }
 
     // ② -m 精确查（个别固件才支持，能查到时输出更小）
+    // [SP-FIX-BM-DUMP] `-m` 不是 bm dump 的合法选项，多数固件上直接非零退出。
+    // 这里保留它只为兼容极少数能识别该选项的固件：① 若已命中就不会走到这里，
+    // 走不到就意味着 ① 没查到，此时 ② 失败也只是降级信号，不改变任何判断。
+    // 随包分发路径（USE_BUNDLED_WORKER=true）根本不会进入本函数。
     if (onStep) {
       onStep(5, '精简查询后台模块');
     }
@@ -359,19 +363,15 @@ export class WorkerInstaller {
   private async ensureBundledPresent(emit: (p: InstallProgress) => void): Promise<boolean> {
     const bundle: string = this.ownBundle();
     emit(pick('check', 55, '确认随包模块在册'));
+    // [SP-FIX-BM-DUMP] 只用全量 `bm dump -n`，去掉不合法的 `-m` 兜底。
+    // `bm dump` 没有 `-m` 参数，带它会报语法错误，精确查反而失败。
     const r: ExecResult = await Gateway.execMarked(
       'bm dump -n ' + bundle + ' 2>&1', 20000);
     const out: string = r.out + (r.err !== undefined ? r.err : '');
-    if (out.indexOf(BUNDLED_MODULE) >= 0) {
+    const found: boolean = out.indexOf(BUNDLED_MODULE) >= 0;
+    if (found) {
       console.info('[SP-INSTALL] 随包模块 ' + BUNDLED_MODULE + ' 已在册');
-      return true;
-    }
-    // -m 精确查作为兜底（个别固件全量 dump 输出过大被截断）
-    const one: ExecResult = await Gateway.execMarked(
-      'bm dump -n ' + bundle + ' -m ' + BUNDLED_MODULE + ' 2>&1', 15000);
-    const oneOut: string = one.out + (one.err !== undefined ? one.err : '');
-    const found: boolean = oneOut.indexOf(BUNDLED_MODULE) >= 0;
-    if (!found) {
+    } else {
       console.warn('[SP-INSTALL] 随包模块不在册，dump 输出：' + out.substring(0, 200));
     }
     return found;

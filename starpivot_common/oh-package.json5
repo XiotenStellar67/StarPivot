@@ -1,0 +1,9 @@
+{
+  "name": "starpivot_common",
+  "version": "1.0.0",
+  "description": "星枢主应用与后台工作模块共用的核心代码（HAR 静态库）",
+  "main": "Index.ets",
+  "author": "",
+  "license": "",
+  "dependencies": {}
+}

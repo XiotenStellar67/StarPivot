@@ -6,13 +6,14 @@ import { http } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
-import { ApiServer } from '../common/ApiServer';
-import { ApiConfig, API_CONFIG_FILE, writeTextAtomic } from '../common/BackgroundSpec';
-import { ExecResult, ProcessItem } from '../common/Broker';
-import { Gateway } from '../common/Gateway';
-import { LocalHdc } from '../common/LocalHdc';
+import { ApiServer } from 'starpivot_common';
+import { ApiConfig, API_CONFIG_FILE, writeTextAtomic } from 'starpivot_common';
+import { newGatewayToken, isStrongToken } from 'starpivot_common';
+import { ExecResult, ProcessItem } from 'starpivot_common';
+import { Gateway } from 'starpivot_common';
+import { LocalHdc } from 'starpivot_common';
 import { BackgroundHost } from '../common/BackgroundHost';
-import { BackgroundStatus, isOnline, Liveness, StatusLoad } from '../common/BackgroundSpec';
+import { BackgroundStatus, isOnline, Liveness, StatusLoad } from 'starpivot_common';
 import { BgEvent, byLabel, HistoryLoad, kindLabel, SHOW_HISTORY } from '../common/BackgroundHistory';
 import { InstallProgress, WorkerManifest } from '../common/WorkerInstaller';
 import { display, window } from '@kit.ArkUI';
@@ -281,6 +282,12 @@ struct Index {
   @State appBusy: boolean = false;
 
   @State apiOn: boolean = false;
+  /**
+   * [SP-FIX-YIELD-FLAG] 正在把 18790 让给后台模块的窗口期。
+   * 只用于抑制看门狗，**不写进共享配置**、也不参与 effectiveApiOn() ——
+   * 否则用户在等待期间拨任何开关，都会把 api-config.json 的 apiOn 改成 false。
+   */
+  private apiYielding: boolean = false;
   @State configWriteError: string = '';
 
   // ---------- 后台常驻（1.2.3 融合：无界面 worker 托管网关）----------
@@ -293,7 +300,6 @@ struct Index {
   @State bgPercent: number = 0;
   @State bgDetail: string = '';
   @State bgManifest: string = '';
-  @State bgSeconds: string = '0';
   @State bgLog: string = '';
   @State bgLogOpen: boolean = false;
   // [SP-FIX-LIVENESS-UI] 判活的三态展示位。
@@ -357,6 +363,8 @@ struct Index {
   @State pinEditOpen: boolean = false;
   @State aboutLegalOpen: boolean = false;
   @State aiDetail: string = '';
+  /** [SP-UI-PROMPT-COLLAPSE] DSH GO 提示词是否展开（默认只露 5 行） */
+  @State aiCodeOpen: boolean = false;
   /** 顶栏是否已滚动：true 时收成悬浮胶囊（DeepSeek 官网那种） */
   @State navScrolled: boolean = false;
   /**
@@ -820,6 +828,54 @@ private async doBgInstall(): Promise<void> {
    * 一键激活。注意：设备侧会在两秒后 force-stop 本应用，
    * 所以这里拿到回执就立刻把界面切成「即将关闭」，不做任何轮询。
    */
+  /**
+   * [SP-UI-CALM-FREEZE] 心跳停了多少 —— **分钟级**，不返回秒。
+   *
+   * 判活每 1.5 秒算一次；如果这里带秒，同一句话每次轮询都会变，界面就在抖。
+   * 分钟级最多一分钟变一次，肉眼是静的。
+   */
+  /** [SP-UI-CALM-FREEZE] 心跳停了多久（分钟数，用于选文案） */
+  private bgHeartbeatAgeMin(): number {
+    const hb: number = this.bgStatus.heartbeatAt;
+    if (hb <= 0) {
+      return 99999;
+    }
+    return Math.floor((Date.now() - hb) / 60000);
+  }
+
+  /** [SP-UI-STABLE-BOX] 状态框的文案：只依赖状态，不含任何随时间变化的数字 */
+  private bgStatusLine(): string {
+    if (this.bgStatusIssue.length > 0) {
+      return '状态文件异常：' + this.bgStatusIssue;
+    }
+    if (this.bgSuspectedFreeze) {
+      return '后台心跳已停 · 可能被系统冻结\n点「停止」再「激活」即可恢复';
+    }
+    if (this.bgOnline) {
+      return '后台正在托管 · 心跳正常';
+    }
+    if (this.bgMsg.length > 0) {
+      return this.bgMsg;
+    }
+    return '后台未托管 · 点「激活后台」可交由独立进程维持';
+  }
+
+  private bgHeartbeatAgeText(): string {
+    const hb: number = this.bgStatus.heartbeatAt;
+    if (hb <= 0) {
+      return '很久';
+    }
+    const mins: number = Math.floor((Date.now() - hb) / 60000);
+    if (mins < 1) {
+      return '不到 1 分钟';
+    }
+    if (mins < 60) {
+      return mins + ' 分钟';
+    }
+    const hrs: number = Math.floor(mins / 60);
+    return hrs + ' 小时 ' + (mins % 60) + ' 分钟';
+  }
+
   private async doBgActivate(): Promise<void> {
     const host: BackgroundHost | null = this.bgHost;
     if (host === null || this.bgBusy) {
@@ -834,18 +890,22 @@ private async doBgInstall(): Promise<void> {
     this.bgMsg = '准备后台会话…';
     this.bgPercent = 0;
     this.bgDetail = '';
+    // [SP-FIX-PORT-YIELD] 记录激活前的前台网关状态，失败时要还回去
+    let yieldApiOn: boolean = false;
     try {
       // 让后台模块拿到的是「此刻」的配置：开关、端口、令牌、shell。
       await this.saveApi(true);
 
       // ── 关键：自动申请长时任务 ────────────────────────────────────
-      // 长时任务（Continuous Task）是后台能活的前提。以前只有用户手动
-      // 打开「后台保活」开关才会申请，而激活后台这条路上从来没申请过 ——
-      // 于是 keepAlive 一直是空，进程一切后台就被挂起，用户从多任务划掉
-      // 就直接没了。这里无条件申请，不再依赖那个开关。
+      // [SP-FIX-MAIN-KEEP] 随包路径**不要**在主进程申请长时任务：
+      //   1. 1.2 秒后主进程就 terminateSelf 了，这个任务在 onDestroy 里又要释放，
+      //      纯属白跑一次 IPC；
+      //   2. 同一应用的 entry 与 :worker 两个进程在 1 秒窗口内并发申请/持有
+      //      dataTransfer，会撞配额（系统侧 9800005 一类），而真正需要它的是 worker。
+      // 只有旧侧载路径（USE_BUNDLED_WORKER=false，主进程不退出）才需要前台自己保活。
       const ui0: common.UIAbilityContext =
         this.getUIContext().getHostContext() as common.UIAbilityContext;
-      if (!KeepAlive.isRunning()) {
+      if (!BackgroundHost.useBundled() && !KeepAlive.isRunning()) {
         try {
           const kr: KeepResult = await KeepAlive.start(ui0);
           this.keepOn = kr.ok;
@@ -862,32 +922,85 @@ private async doBgInstall(): Promise<void> {
         }
       }
 
-      const secs: number = Number.parseInt(this.bgSeconds) || 0;
-      await host.activate(secs, (p: InstallProgress) => {
+      // [SP-FIX-DURATION] 固定 0：随包分发路径由长时任务维持，不做限时会话。
+      // 旧代码读 bgSeconds，但那个输入框已移除（值反正会被忽略）。
+      // ── [SP-FIX-PORT-YIELD] 必须先让出 18790，再激活后台模块 ─────────────
+      // 因果链：host.activate() 会阻塞等 worker 写出「serving=true」的状态，
+      // 而 worker 要 bind 的正是 18790 —— 这个端口此刻仍被本进程的前台网关卡着。
+      // 原来把 api.stop() 放在 activate() 返回之后（下面的 setTimeout 里），
+      // 于是 worker 起来时必然 EADDRINUSE：bind 失败 → state=error →
+      // activate() 抛「起来了但没站住」→ 永远走不到释放端口那一步。首次激活 100% 失败。
+      // 这里只改本地开关、不写共享配置：worker 要读到 apiOn=true 才会真正托管。
+      // [SP-FIX-YIELD-FLAG] 不能用 `this.apiOn = false` 来「让出端口」：
+      // effectiveApiOn() = apiOn || (bgOnline && serving)，激活等待期间后台还没上线，
+      // 一旦把 apiOn 置 false，effectiveApiOn() 立刻变 false —— 用户只要在这 5~20 秒里
+      // 顺手拨一下「局域网/热点/shell」任何一个开关，saveApi(effectiveApiOn()) 就会把
+      // 共享配置里的 apiOn 改写成 false，worker 读到后直接走 waiting 分支不监听。
+      // 所以改用独立的让位标志：apiOn 保持用户的真实意图，看门狗与配置都不受影响。
+      yieldApiOn = this.apiOn;
+      this.apiYielding = true;
+      // [SP-FIX-STOP-ALWAYS] 无条件 stop：看门狗可能正处在 listen 重试中
+      // （那时 isRunning 仍是 false，但底层已经在 bind），漏掉它就会留下
+      // 一个正在抢 18790 的前台网关。
+      try {
+        await this.api.stop();
+      } catch (e) {
+        this.log('让出端口时停止前台网关失败：' + (e as Error).message);
+      }
+      this.apiMsg = '端口已让给后台模块…';
+
+      await host.activate(0, (p: InstallProgress) => {
         this.onInstallProgress(p);
       });
-      this.bgMsg = '已调度。本界面将在 1 秒后主动退出（正常退出，不是崩溃），'
+      this.bgMsg = '已调度。本界面即将主动退出（正常退出，不是崩溃），'
         + '端口让给后台模块，接口继续在 127.0.0.1 上提供服务。';
       this.bgPercent = 100;
+      // [SP-FIX-KEEP-YIELD] 成功后**不要**把 apiYielding 置回 false：
+      // 此刻 bgOnline/bgStatus 还是 1.5 秒轮询的旧值（可能是 false），
+      // 看门狗若在这 1.2 秒窗口里跑一次，会判定「apiOn && !yielding && !isRunning」
+      // 而立刻 api.start() 把刚被 worker 绑上的 18790 抢回来。
+      // 马上就要 terminateSelf，让位标志保持到进程退出即可。
       const ui: common.UIAbilityContext =
         this.getUIContext().getHostContext() as common.UIAbilityContext;
+      // [SP-FIX-EXIT-FAST] 端口在 L892 已经 await 让出过了，这里不再 stop 第二遍，
+      // 也就没必要等 1200ms —— 留 400ms 让界面把「已调度」画完即可。
       setTimeout(() => {
-        // [SP-FIX-BG-HANDOVER] 必须 await stop() 再 terminateSelf。
-        // 旧实现是裸 this.api.stop()：close() 的 Promise 没人等，
-        // terminateSelf 立刻把进程收掉，端口在 worker 起来时还没释放干净 →
-        // 后台模块 listen 撞 EADDRINUSE，用户看到「激活了但接口连不上」。
-        (async (): Promise<void> => {
-          try {
-            await this.api.stop();
-          } catch (e) {
-          }
-          try {
-            ui.terminateSelf();
-          } catch (e) {
-          }
-        })();
-      }, 1200);
+        ui.terminateSelf().then(() => {
+          console.info('[SP-UI] terminateSelf 完成');
+        }).catch((e: BusinessError) => {
+          // [SP-FIX-EXIT-CATCH] terminateSelf 返回 Promise，同步 try/catch 捕不到它。
+          // 退出失败时必须自复位，否则 bgBusy / apiYielding 永久为 true，界面锁死。
+          console.warn('[SP-UI] terminateSelf 失败：' + e.code + ' ' + e.message);
+          this.bgBusy = false;
+          this.apiYielding = false;
+          this.bgMsg = '后台已就绪，但本界面未能自动退出。请手动返回桌面（不影响后台服务）。';
+        });
+      }, 400);
     } catch (e) {
+      // [SP-FIX-PORT-YIELD] 激活失败 → 把前台网关还回去，
+      // 别把用户丢在「后台没起来、前台也让出了」的双空状态里。
+      // [SP-FIX-RESTORE-ORDER] apiOn 只在真正 start 成功后才置 true：
+      // 原来先置 true 再 start，一旦 start 抛错，开关会假亮成「运行中」，
+      // 看门狗接着每 15 秒去撞一次必然失败的端口。
+      this.apiYielding = false;
+      if (yieldApiOn) {
+        try {
+          this.api.setListenAll(this.listenAll);
+          await this.api.start(this.num(this.apiPort, 18790), this.token, this.listenAll);
+          this.api.setShell(this.shellOn);
+          this.apiOn = true;
+          this.apiMsg = '激活失败，前台网关已恢复';
+        } catch (e2) {
+          this.apiOn = false;
+          const m2: string = (e2 as Error).message;
+          const inUse: boolean = m2.indexOf('2303198') >= 0
+            || m2.toLowerCase().indexOf('in use') >= 0 || m2.indexOf('被占用') >= 0;
+          this.refreshBackground();
+          this.apiMsg = inUse
+            ? '激活确认失败，但端口已被占用（后台可能已接管），请先点「停止」再试'
+            : ('激活失败，且前台网关恢复失败：' + m2);
+        }
+      }
       this.bgMsg = '激活失败：' + (e as Error).message;
       this.bgPercent = 0;
       this.bgBusy = false;
@@ -1092,7 +1205,10 @@ private async doBgInstall(): Promise<void> {
   }
 
   private effectiveApiOn(): boolean {
-    return this.apiOn || (this.bgOnline && this.bgStatus.serving);
+    // [SP-FIX-EFF-ON] apiYielding 期间后台还没上线（bgOnline=false），
+    // 只看 apiOn||serving 会在「从后台托管中重激活」时跌成 false ——
+    // 那段时间用户拨任何一个开关，都会把共享配置写成 apiOn:false，worker 直接罢工。
+    return this.apiOn || this.apiYielding || (this.bgOnline && this.bgStatus.serving);
   }
 
   /**
@@ -1214,7 +1330,7 @@ private async doBgInstall(): Promise<void> {
       //    api-config.json 的 apiOn=false，会把 worker 的配置一起改成「不开网关」，
       //    下次 worker 自恢复就只剩心跳 —— 这是比"多试几次"严重得多的连带伤害。
       const portNum: number = this.num(this.apiPort, 18790);
-      if (this.apiOn && !this.api.isRunning) {
+      if (this.apiOn && !this.apiYielding && !this.api.isRunning) {
         if (this.bgOnline && this.bgStatus.serving && this.bgStatus.port === portNum) {
           // 后台正在托管：前台主动让位。共享配置保 true（worker 要继续监听），
           // 前台偏好如实落 false（否则冷启动 restoreApi 又会来抢一次）。
@@ -1919,18 +2035,30 @@ private async doBgInstall(): Promise<void> {
       const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const store = preferences.getPreferencesSync(ctx, { name: 'starpivot' });
       let t = store.getSync('token', '') as string;
-      if (t.length < 12) {
-        t = '';
-        const chars = 'abcdef0123456789';
-        for (let i = 0; i < 24; i++) {
-          t += chars.charAt(Math.floor(Math.random() * chars.length));
-        }
+      // [SP-FIX-TOKEN] 判据统一走共享库的 isStrongToken：长度够、非历史默认值、
+      // 非单字符重复。老版本可能已经把弱令牌落盘了，这里读到就换新。
+      if (!isStrongToken(t)) {
+        t = newGatewayToken();
         store.putSync('token', t);
         store.flush();
       }
       this.token = t;
     } catch (e) {
-      this.token = 'starpivot-default-token';
+      // [SP-FIX-TOKEN] 这里原来是 `this.token = 'starpivot-default-token'`。
+      // 那串常量随代码公开 —— 一旦走到本分支，api-config.json 就会把它带给
+      // worker，网关等于零鉴权；再叠加 listenAll(0.0.0.0) 就是同热点下可远程
+      // 调用的未授权接口。现在改成：只生成一个存在于本次进程内存里的随机令牌，
+      // 不落盘、不可预测。宁可用户这一次要重新复制令牌，也绝不用公开常量服务。
+      let fallback: string = '';
+      try {
+        fallback = newGatewayToken();
+      } catch (e2) {
+        // CSPRNG 都不可用时宁可留空：ApiServer.start() 会 fail-closed 拒绝监听，
+        // 而不是拿一个弱令牌把网关暴露出去。
+        fallback = '';
+      }
+      this.token = fallback;
+      this.log('读取令牌失败，已临时生成随机令牌（本次运行有效）：' + (e as Error).message);
     }
   }
 
@@ -2954,7 +3082,9 @@ private async doBgInstall(): Promise<void> {
   }
 
   private async restartApi(): Promise<void> {
-    if (this.apiBusy) {
+    // [SP-FIX-RESTART-GUARD] 让位窗口内绝不能重启前台网关：18790 刚被让出去，
+    // 这时候重绑要么直接失败，要么在 worker 起来之前把端口抢回来。
+    if (this.apiBusy || this.apiYielding || this.bgBusy) {
       return;
     }
     if (this.apiOn) {
@@ -3064,6 +3194,24 @@ private async doBgInstall(): Promise<void> {
         this.fontStep = step;
         this.applyLook();
       })
+  }
+
+  /**
+   * [SP-UI-STABLE-BOX] 后台托管的固定状态框：**高度恒定**，只换文字。
+   * 以前这里是 if/else 链，状态每 1.5 秒翻一次，框就会一现一隐，整张卡片跟着跳。
+   */
+  @Builder StatusBox(text: string) {
+    Text(text)
+      .fontSize(this.sz(11))
+      .fontColor(this.th.muted)
+      .width('100%')
+      .height(56)
+      .maxLines(2)
+      .textOverflow({ overflow: TextOverflow.Ellipsis })
+      .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+      .backgroundColor(this.th.glassCard2)
+      .borderRadius(16)
+      .border({ width: 1, color: this.th.glassEdge })
   }
 
   @Builder Out(text: string, color: string) {
@@ -3337,7 +3485,7 @@ private async doBgInstall(): Promise<void> {
               })
             Toggle({ type: ToggleType.Switch, isOn: this.apiOn })
               .selectedColor(this.th.accent)
-              .enabled(!this.apiBusy)
+              .enabled(!this.apiBusy && !this.bgBusy)
               .onChange((v: boolean) => {
                 if (v === this.apiOn) {
                   return;
@@ -3481,14 +3629,11 @@ private async doBgInstall(): Promise<void> {
             }
             .width('100%').padding(10).backgroundColor(this.th.glassCard2).borderRadius(12)
             .border({ width: 1, color: this.th.glassEdge })
-          } else if (this.bgStatusIssue.length > 0) {
-            // 状态文件读不出来 ≠ 后台没运行。这句话必须单独出现，否则用户会去点激活，
-            // 而问题其实在文件被写坏（例如写到一半被冻结）。
-            this.Out('状态文件异常：' + this.bgStatusIssue, this.th.delTx)
-          } else if (this.bgSuspectedFreeze) {
-            this.Out((this.bgLiveDetail.length > 0 ? this.bgLiveDetail : '心跳已停') + '｜点「停止」再「激活」可重来', this.th.delTx)
-          } else if (this.bgMsg.length > 0) {
-            this.Out(this.bgMsg, this.bgMsg.indexOf('失败') >= 0 ? this.th.delTx : this.th.muted)
+          } else {
+            // [SP-UI-STABLE-BOX] 这块以前是 if/else 链：判活状态在「疑似冻结 / 在线 / 有消息」
+            // 之间每 1.5 秒翻一次，框就一会儿有一会儿没有 —— 整个卡片高度跟着跳。
+            // 现在**永远渲染**同一个固定高度的框，只换文字（最多两行），布局不再动。
+            this.StatusBox(this.bgStatusLine())
           }
 
           Divider().color(this.th.glassEdge)
@@ -3608,12 +3753,12 @@ private async doBgInstall(): Promise<void> {
           if (this.bgExtraOpen) {
             Column({ space: 8 }) {
               Row({ space: 8 }) {
-                Text('会话时长（秒，0=不限）').fontSize(this.sz(11)).fontColor(this.th.muted).layoutWeight(1)
-                TextInput({ text: this.bgSeconds, placeholder: '0' })
-                  .width(80).height(34).backgroundColor(this.th.glassCard2).fontColor(this.th.text)
-                  .fontSize(this.sz(12)).type(InputType.Number).borderRadius(10)
-                  .border({ width: 1, color: this.th.glassEdge })
-                  .onChange((v: string) => { this.bgSeconds = v; })
+                Text('会话时长').fontSize(this.sz(11)).fontColor(this.th.muted).layoutWeight(1)
+                // [SP-FIX-DURATION] 原来这里是个可输入框（秒，0=不限），但随包分发路径
+                // 下 WorkerCore 固定传 0（不限时），输入任何非零值都会被静默忽略 —
+                // 用户以为设了 30 分钟，实际无限跑。改成就绪状态展示，不再假装可配。
+                Text(BackgroundHost.useBundled() ? '不限时（长时任务维持）' : '按输入时长')
+                  .fontSize(this.sz(12)).fontColor(this.th.accent)
               }
               .width('100%')
 
@@ -3663,11 +3808,17 @@ private async doBgInstall(): Promise<void> {
           Row({ space: 10 }) {
             Column({ space: 2 }) {
               Text('局域网访问（卓易通需要）').fontSize(this.sz(13)).fontColor(this.th.text)
-              if (this.listenAll) {
-                Text('0.0.0.0 · 需开热点，宿主 172.17.11.1').fontSize(this.sz(11)).fontColor(this.th.accent).maxLines(1)
-              }
             }
             .alignItems(HorizontalAlign.Start).layoutWeight(1)
+            // [SP-UI-LAN-HINT-RIGHT] 「需开热点」从标题下面的小字挪到开关左边，并放大：
+            // 它是对开关状态的即时说明，放在开关旁边才看得懂；下面已经有开关，不需要再加横幅。
+            if (this.listenAll) {
+              Text('需开热点')
+                .fontSize(this.sz(14))
+                .fontWeight(FontWeight.Bold)
+                .fontColor(this.th.accent)
+                .maxLines(1)
+            }
             Toggle({ type: ToggleType.Switch, isOn: this.listenAll })
               .selectedColor(this.th.accent)
               .onChange((v: boolean) => {
@@ -3696,6 +3847,15 @@ private async doBgInstall(): Promise<void> {
 
           Row({ space: 10 }) {
             Text('热点保活').fontSize(this.sz(13)).fontColor(this.th.text).layoutWeight(1)
+            // [SP-UI-HOTSPOT-HINT] 与「需开热点」同样的位置：开关左边、放大。
+            // 保活实际跑在 worker 里，所以后台没托管时给「需激活后台」，已托管时给「已托管」。
+            if (this.hotspotKeep) {
+              Text(this.bgOnline ? '已托管' : '需激活后台')
+                .fontSize(this.sz(14))
+                .fontWeight(FontWeight.Bold)
+                .fontColor(this.bgOnline ? this.th.muted : this.th.accent)
+                .maxLines(1)
+            }
             Toggle({ type: ToggleType.Switch, isOn: this.hotspotKeep })
               .selectedColor(this.th.accent)
               .onChange((v: boolean) => {
@@ -4122,6 +4282,18 @@ private async doBgInstall(): Promise<void> {
     Column({ space: 10 }) {
       Row({ space: 8 }) {
         Text(title).fontSize(this.sz(14)).fontWeight(FontWeight.Bold).fontColor(this.th.text).layoutWeight(1)
+        // [SP-UI-PROMPT-COLLAPSE] 提示词太长，默认只露 5 行；「展开/收起」在复制按钮左边，
+        // 复制按钮始终复制**完整**内容，不受折叠影响。
+        Text(this.aiCodeOpen ? '收起' : '展开')
+          .fontSize(this.sz(12))
+          .fontColor(this.th.muted)
+          .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+          .borderRadius(12)
+          .backgroundColor(this.th.glassCard2)
+          .border({ width: 1, color: this.th.glassEdge })
+          .onClick(() => {
+            this.aiCodeOpen = !this.aiCodeOpen;
+          })
         Text('复制')
           .fontSize(this.sz(12))
           .fontWeight(FontWeight.Bold)
@@ -4141,6 +4313,8 @@ private async doBgInstall(): Promise<void> {
         .fontFamily('monospace')
         .lineHeight(18)
         .width('100%')
+        .maxLines(this.aiCodeOpen ? 9999 : 5)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
         .padding(14)
         .backgroundColor(this.th.glassCard2)
         .borderRadius(16)
@@ -4164,7 +4338,10 @@ private async doBgInstall(): Promise<void> {
         Image(icon)
           .width(40)
           .height(40)
-          .objectFit(ImageFit.Contain)
+          // [SP-UI-ICON-FULL] 无 tint 的入口直接画满 40×40，并补圆角：
+          // 小豆/Muse 的官方图标是整块方图（四角不透明），不加圆角会显得比别的方块硬。
+          .borderRadius(12)
+          .objectFit(ImageFit.Cover)
           .opacity(0.92)
       } else {
         Stack() {
@@ -4251,6 +4428,14 @@ private async doBgInstall(): Promise<void> {
         Row({ space: 10 }) {
           this.AiFutureItem('GPT', 'OpenAI', $r('app.media.ai_gpt'), '#3310A37F')
           this.AiFutureItem('TODAY', 'AI 助手', $r('app.media.ai_today'), '')
+        }
+        .width('100%')
+
+        Row({ space: 10 }) {
+          // [SP-UI-AI-ICONS] 新增两个待接入入口（用户点名要的）。
+          // tint 传空串 = 走「无底色平铺」路径，图标才能画满 40×40（带 tint 时只画 24×24）。
+          this.AiFutureItem('小豆', 'AI 伙伴', $r('app.media.ai_xiaodou'), '')
+          this.AiFutureItem('Muse', 'AI 创作', $r('app.media.ai_muse'), '')
         }
         .width('100%')
       }
@@ -4493,16 +4678,12 @@ private async doBgInstall(): Promise<void> {
         .shadow({ radius: 14, color: '#38000000', offsetX: 0, offsetY: 6 })
 
         Column({ space: 6 }) {
-          Text(this.aboutLegalOpen ? '权限边界 ▴' : '权限边界 ▾')
+          // [SP-UI-ABOUT-FLAT] 关于页这一段不再折叠：内容只有一句，多一次点击没有意义。
+          Text('权限边界')
             .fontSize(this.sz(12)).fontColor(this.th.muted)
             .padding({ top: 4, bottom: 4 })
-            .onClick(() => {
-              this.aboutLegalOpen = !this.aboutLegalOpen;
-            })
-          if (this.aboutLegalOpen) {
-            Text('能力边界与 uid 2000(shell) 一致，不绕过系统权限模型，仅在已授权设备上使用。')
-              .fontSize(this.sz(11)).fontColor(this.th.muted).width('100%').lineHeight(17)
-          }
+          Text('能力边界与 uid 2000(shell) 一致，不绕过系统权限模型，仅在已授权设备上使用。')
+            .fontSize(this.sz(11)).fontColor(this.th.muted).width('100%').lineHeight(17)
         }
         .alignItems(HorizontalAlign.Start)
         .width('100%')

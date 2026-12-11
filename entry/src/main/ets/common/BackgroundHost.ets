@@ -2,8 +2,8 @@ import { common, bundleManager } from '@kit.AbilityKit';
 import { util } from '@kit.ArkTS';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { socket } from '@kit.NetworkKit';
-import { ExecResult } from './Broker';
-import { Gateway } from './Gateway';
+import { ExecResult } from 'starpivot_common';
+import { Gateway } from 'starpivot_common';
 import { InstallProgress, WorkerInstaller, WorkerManifest } from './WorkerInstaller';
 import {
   BackgroundStatus, Liveness, LOAD_BROKEN, LOAD_MISSING, LOAD_OK, LOAD_OVERSIZE, LOAD_UNREADABLE,
@@ -11,8 +11,8 @@ import {
   LIVE_FROZEN, LIVE_HEARTBEAT_STALE, USE_BUNDLED_WORKER,
   MAX_RUN_SECONDS, PROBE_MIN_GAP_MS, PROBE_TIMEOUT_MS, PROBE_TOTAL_MS, ProbeSnapshot, STATUS_FILE, STATUS_MAX_BYTES, STOP_FILE, StatusLoad,
   WORKER_MODE, WORKER_MODULE, WORKER_RUNNER, isOnline, judgeLiveness, parseStatusRaw, removeQuietly,
-  shouldProbe, writeTextAtomic
-} from './BackgroundSpec';
+  shouldProbe, writeTextAtomic, ROUND_FILE
+} from 'starpivot_common';
 import {
   BgEvent, BY_HOST, BY_SYSTEM, BY_USER, EV_ACTIVATED, EV_EXPIRED, EV_FROZEN_SUSPECT,
   EV_HEARTBEAT_STALE, EV_RECOVERED, EV_STATUS_CORRUPTED, EV_STATUS_REWOUND, EV_STOPPED,
@@ -167,6 +167,34 @@ export class BackgroundHost {
   private lastLiveState: string = '';
   /** 上一次见到的心跳时间，用于识别时间回退（重装/恢复会让时间跳回去） */
   private lastHeartbeatAt: number = 0;
+  /**
+   * [SP-FIX-OP-MUTEX] 激活/停止的进程级互斥。
+   *
+   * 用「租约 + 代次」而不是一个布尔：
+   *   · 布尔一旦某个 await 永不返回（Gateway.exec、LocalHdc.acquireLock 都可能），
+   *     finally 就永远不执行，此后整个进程都激活不了也停不了；
+   *   · 代次让超时后晚归的旧任务不会误释放新一轮的锁。
+   */
+  private static opBusyAt: number = 0;
+  private static opToken: number = 0;
+  private static readonly OP_LEASE_MS: number = 90000;
+
+  private static acquireOp(): number {
+    const now: number = Date.now();
+    if (BackgroundHost.opBusyAt > 0
+      && now - BackgroundHost.opBusyAt < BackgroundHost.OP_LEASE_MS) {
+      throw new Error('后台激活或停止正在进行中，请勿重复操作');
+    }
+    BackgroundHost.opBusyAt = now;
+    BackgroundHost.opToken = BackgroundHost.opToken + 1;
+    return BackgroundHost.opToken;
+  }
+
+  private static releaseOp(tok: number): void {
+    if (BackgroundHost.opToken === tok) {
+      BackgroundHost.opBusyAt = 0;
+    }
+  }
 
   constructor(ctx: common.Context) {
     this.ctx = ctx;
@@ -185,6 +213,11 @@ export class BackgroundHost {
 
   private stopPath(): string {
     return this.dir() + '/' + STOP_FILE;
+  }
+
+  /** [SP-FIX-ROUND] 本轮实例标识文件：主模块写，worker 启动时读走并写进每份心跳 */
+  private roundPath(): string {
+    return this.dir() + '/' + ROUND_FILE;
   }
 
   /**
@@ -630,6 +663,11 @@ export class BackgroundHost {
    */
   async activate(seconds: number, onProgress: (p: InstallProgress) => void): Promise<LaunchResult> {
     const result: LaunchResult = new LaunchResult();
+    // [SP-FIX-OP-MUTEX] 同一时刻只允许一个激活/停止在跑。
+    // 两次 activate() 并发会写两次 round、下发两次 aa start：第一个 worker 可能
+    // 认领第二个 round，于是「第 1 次激活」永远等不到、必然超时，界面来回刷。
+    const tok: number = BackgroundHost.acquireOp();
+    try {
     // [SP-FIX-ISINSTALLED] 同上：版本不符时要允许用内嵌 worker 覆盖重装，
     // 否则升级主包后 worker 永远是旧的。
     result.installed = await this.installer.ensure(onProgress, true);
@@ -637,8 +675,56 @@ export class BackgroundHost {
     // 清掉上一次的停止标记，否则新会话刚起来就自己退了
     removeQuietly(this.stopPath());
 
+    // [SP-FIX-PRESTART] 覆盖升级场景：旧 worker（entry_test 模块）可能还在跑，
+    // 它同样轮询应用级 STOP_FILE。不先请它退出就拉起新的，会出现
+    // 「新 worker 抢不到 18790」「ping 由旧进程回应」这种**假通过**。
+    // [SP-FIX-PRESTART-SKIP] 随包路径**不做** PRESTART：
+    // 现在 `aa start` 命中 SINGLETON 后由 worker 自己在进程内完成
+    // 「停旧 core → 等它退净 → 重建」，比主模块盲等 1200ms 更准，也更快。
+    // 而且 PRESTART 的 STOP_FILE 若与新会话的 clearStop() 交错，会造出
+    // 「旧的在关、新的被标记杀掉」的竞态。
+    // 只有旧侧载路径（aa test + entry_test）仍需要写标记请旧实例退出。
+    if (!BackgroundHost.useBundled() && (this.online() || this.status().running)) {
+      try {
+        writeTextAtomic(this.stopPath(), '' + Date.now());
+        await sleep(1200);
+      } catch (e) {
+      }
+      removeQuietly(this.stopPath());
+    }
+
+    // [SP-FIX-ROUND] 本轮实例标识：worker 启动时读走它、写进每一份心跳。
+    // 激活判据只认带着这个标识的心跳 —— 旧进程的心跳（round 为空）永远不算数。
+    // [SP-FIX-ROUND-ENTROPY] 只靠 Date.now() 会在同毫秒重入或时钟回拨时撞值，
+    // 加一段随机后缀把碰撞概率压到可忽略。
+    const roundId: string = '' + Date.now() + '-' + Math.floor(Math.random() * 1000000);
+    // [SP-FIX-ROUND] 只有随包 worker（entry_worker）认识 round 字段。
+    // 切到旧路径（USE_BUNDLED_WORKER=false，走 aa test + entry_test 模块）时，
+    // 那个旧 worker 不会写 round —— 若还硬要求 round 匹配，激活会永远判失败。
+    const requireRound: boolean = BackgroundHost.useBundled();
+    if (requireRound) {
+      try {
+        writeTextAtomic(this.roundPath(), roundId);
+      } catch (e) {
+        // [SP-FIX-ROUND-WRITEFAIL] 写不进去就 100% 不可能被本轮认领：
+        // 继续下发 aa start 只会拉起一个永远不被承认的孤儿 worker，然后空等 20 秒
+        // 报「未带来新心跳」，把磁盘/权限问题伪装成 worker 起不来。直接抛。
+        throw new Error('写入本轮激活标识失败（' + this.roundPath() + '）：'
+          + (e as Error).message);
+      }
+    }
+
     onProgress(pickProgress('launch', 96, '调度后台会话'));
-    const cmd: string = BackgroundHost.launchCommand(this.ownBundle(), clampSeconds(seconds));
+    // [SP-FIX-START-RECEIPT] 根据开关选路径：随包模块用 aa start，旧侧载用 aa test。
+    // 以前硬编码走 launchCommand()，USE_BUNDLED_WORKER=false 也不会切到旧路径，
+    // 那个开关是空的。现在真正实现双路径。
+    const cmd: string = BackgroundHost.useBundled()
+      ? BackgroundHost.launchCommand(this.ownBundle(), clampSeconds(seconds))
+      : BackgroundHost.launchCommandLegacy(this.ownBundle(), clampSeconds(seconds));
+    // [SP-FIX-BASEHB] 基线必须在**下发命令之前**采样。
+    // GRACE=0 之后 worker 可能与 Gateway.exec 并发启动，如果它先写了首份心跳，
+    // exec 返回后再采基线就把这份心跳算进基线里，白等一个 2 秒的心跳周期。
+    const baseHb: number = this.status().heartbeatAt;
     const r: ExecResult = await Gateway.exec(cmd, 15000, 'SP_SCHEDULED');
     result.echo = r.out.trim();
     // ── 这里曾经必假 ─────────────────────────────────────────────────
@@ -651,18 +737,92 @@ export class BackgroundHost {
     // 现在只看通道是否正常返回（code === 0）：endMark 命中会提前正常返回，
     // 未命中则超时返回，两种情况 code 都是 0，而调度命令在 `&` 之前就已下发。
     result.scheduled = r.code === 0;
-    if (!result.scheduled) {
-      // 回执没回来 ≠ 调度失败。命令是 `& echo SP_SCHEDULED` 发出去的，
-      // 通道若在回执到达前被切断（旧版 force-stop 只有 2 秒，正是这种情况），
-      // 调度其实已经发生。用「worker 是否在写心跳」复核一次再决定成败。
-      await sleep(4000);
-      const alive: boolean = this.online();
-      if (!alive) {
-        throw new Error('后台调度命令未回执，且模块没有起来：'
-          + (r.err.length > 0 ? r.err : result.echo.slice(-200)));
-      }
-      result.scheduled = true;
+    // [SP-FIX-ASYNC-ACTIVATE] 随包路径**不在这里等确认**：
+    // 真机实测，主界面 Ability 一终止，sceneboard 就以 ClearSession 清掉整个包，
+    // 刚起来的 :worker 会被连坐杀掉。唯一可行顺序是「先退主界面、延时再起 worker」。
+    // 所以这里下发完命令立即返回，由界面负责让出端口并退出；
+    // 确认改到下次打开时读 status（那时 worker 早已在服务）。
+    if (BackgroundHost.useBundled()) {
+      onProgress(pickProgress('done', 100, '已提交后台调度'));
+      this.hist.record(EV_ACTIVATED, BY_USER,
+        '用户点「激活后台」（异步提交，界面随后退出）', false, 0, '', 0);
+      return result;
     }
+    // ── [SP-FIX-START-VERIFY] 确认 worker 真的起来了 ─────────────────────
+    // 不能用 `this.online()` 单独判断：它只看「6 秒内有心跳」，
+    // 上一个 worker 如果还没完全退出，它的旧心跳会让本轮立即判成功。
+    // 正确判据是「心跳时间戳严格超过调度前记录的基线」——
+    // 那是这一轮新进程写进去的，骗不了人。
+    //
+    // 时序也要说清楚：脚本里先 sleep GRACE 再 aa start，所以真正拉起
+    // 发生在约 4 秒后；这里给 20 秒窗口（4 秒等待 + 16 秒容错）。
+    //
+    // [SP-FIX-DEADLINE] 原来是 12 秒（4 + 8）。评审指出偏紧：冷启动要
+    // 读共享配置 → 初始化 Gateway/LocalHdc → bind 端口 → 写首份心跳，
+    // 低端机或系统刚启动时很容易顶到 8 秒容错，于是「明明起来了却报失败」。
+    // 代价只是失败时多等 8 秒，换来的是不再误报 —— 值得。
+    // 轮询 600ms 一次，20 秒约 33 次，开销可忽略。
+    // [SP-FIX-ROUND] 判据升级为三项同时成立，且要**连续两次**读到都是好的：
+    //   ① st.round === roundId   —— 这份心跳是本轮实例写的，不是旧进程留的
+    //   ② st.heartbeatAt > baseHb —— 严格晚于调度前基线
+    //   ③ st.state !== 'error'    —— 没有落进「起来但绑端口失败」的坑
+    // 为什么要两次：WorkerCore.run() 是先起心跳、后 bind 端口（心跳在 serveGateway
+    // 之前）。只读一次就可能正好落在「心跳已写、bind 还没失败」的窗口里，
+    // 于是把「端口被旧进程占着」误判成启动成功 —— 这正是评审 Q4 指出的假通过。
+    // 隔 1 秒再确认一次，bind 成败就一定能显形。
+    // [SP-FIX-ROUND] 只有随包 worker（entry_worker）认识 round 字段。
+    // 切到旧路径（USE_BUNDLED_WORKER=false，走 aa test + entry_test 模块）时，
+    // 那个旧 worker 不会写 round —— 若还硬要求 round 匹配，激活会永远判失败。
+    // 所以这一条只在 useBundled() 为真时启用；旧路径退回原来的「心跳比基线新」判据。
+    let started: boolean = false;
+    let failMsg: string = '';
+    // [SP-FIX-POLL-LADDER] 原来进循环先硬睡 600ms 才第一次读盘 —— 冷启动很快时
+    // 这 600ms 是纯损失。改成前密后疏的阶梯：单进程通常 1~2 轮内就能读到 serving。
+    const LADDER: number[] = [80, 100, 150, 200, 300, 500];
+    let step: number = 0;
+    const DEADLINE: number = Date.now() + 20000;
+    while (Date.now() < DEADLINE) {
+      const wait: number = LADDER[step < LADDER.length ? step : LADDER.length - 1];
+      step = step + 1;
+      await sleep(wait);
+      const st: BackgroundStatus = this.status();
+      if (requireRound && st.round !== roundId) {
+        // 不是本轮实例写的（旧 worker / 别的会话）—— 一律不认
+        continue;
+      }
+      // [SP-FIX-WAITING] 'waiting' 是 WorkerCore 的终态早退（读不到配置 /
+      // apiOn=false / 令牌太短），它**照样每 2 秒发心跳**。只排除 'error' 的话，
+      // 一个「活着但根本没监听」的 worker 会被判成激活成功。
+      // [SP-FIX-FINISHED] 'finished' 也要当失败：重建放弃时旧 core 先被写进
+      // state='error'，但它在 0~500ms 后读到 STOP_FILE 会覆盖成 'finished'。
+      // 只拦 error/waiting 的话，主模块若错过那个窗口就会一路 continue 到 20 秒，
+      // 报一个指向「模块未随包安装」的错误。
+      if (st.state === 'error' || st.state === 'waiting' || st.state === 'finished') {
+        failMsg = st.message;
+        break;
+      }
+      // [SP-FIX-SERVING] 唯一可信的就绪信号是 serving ——
+      // WorkerCore 只有在 api.start() 绑定端口成功之后才写 serving=true / port，
+      // 而心跳在 bind 之前就已经在写了。原先靠「连续两次读到好状态」是假保证：
+      // 心跳周期 2 秒，1.2 秒内读到的其实是同一份还没 bind 的快照。
+      if (st.running && st.serving && st.state === 'serving'
+        && st.port > 0 && st.heartbeatAt > baseHb) {
+        started = true;
+        break;
+      }
+    }
+    if (failMsg.length > 0) {
+      throw new Error('后台模块起来了但没站住：' + failMsg
+        + '（本轮 ' + roundId + '）。最常见原因是 18790 还被上一个会话占着 —— '
+        + '先在「中枢」页点一次「停止后台托管」再试。');
+    }
+    if (!started) {
+      const now: number = this.status().heartbeatAt;
+      throw new Error('后台调度后模块未带来新心跳（基线 ' + baseHb + '，当前 ' + now + '）。'
+        + '可能原因：worker 模块未随包安装、aa start 被拒（可见性/权限）、'
+        + '或端口被占用未能 bind。请点「查看后台日志」核对 SP_AA_RC 与 worker 日志。');
+    }
+    result.scheduled = true;
     onProgress(pickProgress('done', 100, '已调度，界面即将关闭'));
     // 用户动作单独记：by=BY_USER 且 inferred=false —— 这是当事人自报，不是推断
     this.hist.record(EV_ACTIVATED, BY_USER,
@@ -670,6 +830,10 @@ export class BackgroundHost {
         + '，会话 ' + (seconds === 0 ? '不限时' : (seconds + ' 秒')),
       false, 0, '', 0);
     return result;
+    } finally {
+      // [SP-FIX-OP-MUTEX] 无论成功、失败还是抛错都要解锁
+      BackgroundHost.releaseOp(tok);
+    }
   }
 
   /**
@@ -678,6 +842,10 @@ export class BackgroundHost {
    * 再兜底 force-stop 一次 —— 标记读不到或进程卡死时也能停干净。
    */
   async stop(): Promise<void> {
+    // [SP-FIX-OP-MUTEX] 与 activate 共用一把锁：两边都会写 STOP_FILE / 等 1.2 秒，
+    // 交错执行会让「停止标记」被对方的清理逻辑删掉，或让激活等来一个已被 kill 的会话。
+    const tok: number = BackgroundHost.acquireOp();
+    try {
     try {
       writeTextAtomic(this.stopPath(), '' + Date.now());
     } catch (e) {
@@ -692,6 +860,9 @@ export class BackgroundHost {
     // 「点了停止」这件事一定留痕：即使上面 force-stop 兜底失败，
     // 也能从历史里看出「是谁停的、什么时候停的」，而不是只剩一个空白状态。
     this.hist.record(EV_STOPPED, BY_USER, '用户点「停止」后台托管', false, 0, '', 0);
+    } finally {
+      BackgroundHost.releaseOp(tok);
+    }
   }
 
   /** 透传安装器诊断：bm dump 的原始概览，用于判断「识别不到」的真因 */
@@ -748,15 +919,33 @@ export class BackgroundHost {
    * 否则新 worker 会和还没退干净的主应用抢同一个监听端口。
    */
   static launchCommand(bundle: string, seconds: number): string {
-    const GRACE: number = 4;
+    // [SP-FIX-GRACE-REAL] 真机实测：主界面 Ability 终止时，sceneboard 会以
+    // ClearSession 把整个包的进程清掉，连已经起来的 :worker 一起杀。
+    // 所以 worker 必须在主界面**消失之后**才启动 —— 这里必须留延时。
+    const GRACE: number = 3;
     // seconds 参数保留在签名里是为了不改调用方；正式模块用长时任务维持，
     // 不做「限时会话」，worker 侧固定读 0（不限时）。
+    //
+    // ── [SP-FIX-NO-SUICIDE] 这里绝不能 `aa force-stop` 主应用 ──────────
+    // 旧实现是 `sleep 4; aa force-stop <bundle>; sleep 1; aa start ...`。
+    // 但 activate() 就跑在主应用进程里，它要在调度后等待并确认 worker 起来了。
+    // 两者时间线直接冲突：
+    //     t=0     提交 detached 命令，立刻返回
+    //     t=4     脚本 aa force-stop —— 把正在等待确认的主应用杀掉
+    //     t=4     主应用的 this.online() 永远等不到
+    //     t=5     脚本才真正 aa start
+    // 结果：确认动作比真正的启动更早，判活必然失败；而且主应用被强杀，
+    // 界面接收不到任何结论，用户看到「点了激活然后应用没了」。
+    //
+    // 现在主应用自己负责退出（activate() 返回后界面 terminateSelf），
+    // 脚本只负责延时拉起 worker —— 这个延时是为了让主应用先释放端口。
+    //
+    // 退出码必须捕获：SP_SCHEDULED 只代表命令已下发，不代表 worker 起来了。
     const inner: string =
-      'echo SP_CHILD_READY; sleep ' + GRACE + '; ' +
-      'aa force-stop ' + bundle + '; echo SP_OLD_STOPPED; ' +
-      'sleep 1; ' +
+      'echo SP_CHILD_READY; ' + (GRACE > 0 ? ('sleep ' + GRACE + '; ') : '') +
       'aa start -b ' + bundle + ' -a ' + BUNDLED_ABILITY + ' -m ' + BUNDLED_MODULE + '; ' +
-      'echo SP_STARTED; ' +
+      'rc=$?; echo SP_AA_RC=' + '$rc; ' +
+      'if [ $rc -eq 0 ]; then echo SP_STARTED; else echo SP_START_FAIL; fi; ' +
       'echo SP_COMMAND_FINISHED';
     return "/bin/nohup /bin/setsid /bin/sh -c '" + inner + "' </dev/null >" + WORKER_LOG +
       ' 2>&1 & echo SP_SCHEDULED';
@@ -784,7 +973,7 @@ export class BackgroundHost {
     //   t=4s    兜底 aa force-stop（若主界面因故没退干净，这一步收尾；
     //           已经退了的话它就是空操作，不会留下额外痕迹）
     //   t=5s    aa test 拉起 worker，此时端口已经空出来了
-    const GRACE: number = 4;
+    const GRACE: number = 0;
     // ── uitest 守护进程 ────────────────────────────────────────────
     // 这一步是从轻启身上实测挖出来的，也是「后台被系统收走」的关键。
     //
@@ -801,7 +990,7 @@ export class BackgroundHost {
     // 因此 aa test 必须后台化（&），否则 shell 会阻塞在它上面永远走不到后面那步。
     // 最后用 wait 收住，保证 setsid 会话不会提前散掉。
     const inner: string =
-      'echo SP_CHILD_READY; sleep ' + GRACE + '; ' +
+      'echo SP_CHILD_READY; ' + (GRACE > 0 ? ('sleep ' + GRACE + '; ') : '') +
       'aa force-stop ' + bundle + '; echo SP_OLD_STOPPED; ' +
       'sleep 1; ' +
       'aa test -b ' + bundle + ' -m ' + WORKER_MODULE +

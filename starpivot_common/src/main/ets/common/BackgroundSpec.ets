@@ -1,4 +1,5 @@
 import { fileIo as fs } from '@kit.CoreFileKit';
+import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 
 /**
  * 后台常驻（无界面 worker）的共享契约。
@@ -23,6 +24,16 @@ export const RECEIPT_FILE: string = 'installed-worker.sha256';
 export const STATUS_FILE: string = 'background-status.json';
 /** 停止标记（主模块写、工作模块读，读到就自行退出） */
 export const STOP_FILE: string = 'background-stop.flag';
+/**
+ * [SP-FIX-ROUND] 本轮激活的实例标识（主模块写、工作模块读，并写回心跳文件）。
+ *
+ * 解决的问题：激活判据原来是「心跳时间戳比基线新 && running」—— 它**认不出是谁写的**。
+ * 旧 worker 还活着、或新 worker 刚写心跳还没轮到绑端口就失败时，
+ * 主模块都会宣布成功，实际网关却在由旧进程回应（假通过）。
+ * 现在主模块每次激活生成一个 round，worker 启动时读到它、随即写进每份心跳；
+ * 主模块只认 round 相同的心跳，并且要求连续两次读到的状态都不是 error。
+ */
+export const ROUND_FILE: string = 'background-round.txt';
 
 /**
  * 网关配置的共享传递文件。
@@ -54,6 +65,87 @@ export class ApiConfig {
   hotspotKeep: boolean = true;
   updatedAt: number = 0;
 }
+
+// ── 网关令牌强度（[SP-FIX-TOKEN] 安全修复）───────────────────────────────
+//
+// 历史漏洞：主界面 loadToken() 在 preferences 读写抛异常时，会把令牌兜底成
+// 硬编码字符串 'starpivot-default-token'。这串常量随代码公开，于是：
+//   兜底触发（存储损坏/权限异常） → api-config.json 里写进这串
+//   → worker 拿它启动网关 → 任何知道这串的人都能调全部接口
+// 再叠加 listenAll 绑 0.0.0.0，就是同热点下可远程利用的未授权访问。
+//
+// 修法不是「把常量换个值」，而是**fail-closed**：
+//   1. 生成一律走 CSPRNG（cryptoFramework.createRandom），不再用 Math.random，
+//      也不再有静态兜底；
+//   2. 启动监听前用 isStrongToken() 验一遍，弱令牌直接抛错拒绝 bind ——
+//      这样即使配置文件被写坏、被手工改成弱值，网关也不会带着弱令牌对外服务；
+//   3. listenAll(0.0.0.0) 不单独设条件：它必须先过同一个 start() 校验，
+//      所以「监听所有网卡」等价于「令牌必须强」。
+//
+// 为什么把规则放在共享库：entry 负责生成/落盘，entry_worker 负责读取后启动，
+// ApiServer 负责最终校验。三处必须是同一套判据，否则一定有一个环节先漂移。
+
+/** 令牌最小长度。低于此长度视为弱令牌。 */
+export const TOKEN_MIN_LEN: number = 12;
+/** 令牌字节数（CSPRNG 取 16 字节 → 32 位十六进制字符）。 */
+export const TOKEN_BYTES: number = 16;
+/** 历史版本的硬编码兜底令牌。只作为黑名单存在，永不生成。 */
+export const LEGACY_DEFAULT_TOKEN: string = 'starpivot-default-token';
+
+/**
+ * 生成一个新的网关令牌（32 位小写十六进制）。
+ *
+ * 用 CSPRNG 而不是 Math.random：Math.random 是可预测的 PRNG，
+ * 一旦攻击者能观察到若干个历史令牌就能推断后续值。这里每次只需 16 字节，
+ * 开销可以忽略。
+ */
+export function newGatewayToken(): string {
+  const rnd: cryptoFramework.Random = cryptoFramework.createRandom();
+  const blob: cryptoFramework.DataBlob = rnd.generateRandomSync(TOKEN_BYTES);
+  const bytes: Uint8Array = blob.data;
+  const hex: string = '0123456789abcdef';
+  let out: string = '';
+  for (let i = 0; i < bytes.length; i++) {
+    const b: number = bytes[i];
+    out += hex.charAt((b >> 4) & 0x0f);
+    out += hex.charAt(b & 0x0f);
+  }
+  return out;
+}
+
+/**
+ * 令牌是否足够强，可以拿来对外监听。
+ *
+ * 判据刻意保守：长度够 + 不是历史默认值 + 不是单一字符重复。
+ * 不检查字符集，因为用户可能手工粘贴自己的令牌。
+ */
+export function isStrongToken(token: string): boolean {
+  if (token.length < TOKEN_MIN_LEN) {
+    return false;
+  }
+  if (token === LEGACY_DEFAULT_TOKEN) {
+    return false;
+  }
+  // 形如 'aaaaaaaaaaaa' / '000000000000' 的重复串
+  let allSame: boolean = true;
+  const first: string = token.charAt(0);
+  for (let i = 1; i < token.length; i++) {
+    if (token.charAt(i) !== first) {
+      allSame = false;
+      break;
+    }
+  }
+  if (allSame) {
+    return false;
+  }
+  return true;
+}
+
+/** 弱令牌统一用这句报错，便于 UI 与日志识别。 */
+export const TOKEN_WEAK_MSG: string =
+  '网关令牌强度不足（须 ≥ ' + TOKEN_MIN_LEN + ' 位且非历史默认值），已拒绝启动监听。' +
+  '请在「中枢」页重新生成令牌。';
+
 
 /** 心跳间隔 */
 export const HEARTBEAT_MS: number = 2000;
@@ -89,6 +181,11 @@ export const MAX_RUN_SECONDS: number = 43200;
  */
 export class BackgroundStatus {
   running: boolean = false;
+  /**
+   * [SP-FIX-ROUND] 写这份心跳的那一轮实例标识。空串 = 旧版本 worker（不认识这个字段），
+   * 主模块一律不认 —— 这样「覆盖升级后旧 worker 还在跑」不会被误判成本轮成功。
+   */
+  round: string = '';
   /** 本次会话开始时刻 */
   startedAt: number = 0;
   /** 会话截止时刻，0 = 不限时 */
@@ -140,24 +237,45 @@ export function isOnline(st: BackgroundStatus, now: number = Date.now()): boolea
 
 /** 先写 .tmp 再 rename：任何时刻读到的都是完整 JSON，不会读到半截 */
 export function writeTextAtomic(path: string, text: string): void {
-  const f: fs.File = fs.openSync(path + '.tmp', fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+  // [SP-FIX-TMP-UNIQUE] 临时文件必须每个进程/每次写都不同名。
+  //
+  // 原来固定用 path + '.tmp'：旧 worker 还在退、新 worker 已经起来的那 1.2 秒里，
+  // 两个进程会同时 open 同一个 .tmp —— 一个把内容 TRUNC 掉，另一个 rename 时
+  // .tmp 已经被对方搬走，直接 ENOENT。结果可能是：状态文件被写成半截 JSON，
+  // 或者新 worker 的 saveStatus 抛异常 → storageFailed → 主循环自己退出。
+  // 两个进程同 bundle 同 UID，谁也挡不住谁，只能靠唯一文件名各写各的。
+  const uniq: string = '' + Date.now() + '-' + Math.floor(Math.random() * 1000000);
+  const tmp: string = path + '.' + uniq + '.tmp';
+  // [SP-FIX-TMP-CLEANUP] 任何一步抛错都要把这次自己创建的 .tmp 删掉。
+  // 心跳是 2 秒一次，如果 ENOSPC / IO 异常时把 .tmp 留在盘上，
+  // 长期运行会一点点堆到磁盘满 —— 而且这些残骸没有任何用处。
+  // 注意：只删**本次**创建的这一个，绝不去扫 *.tmp —— 另一个进程可能正在写它的。
+  let renamed: boolean = false;
   try {
-    fs.writeSync(f.fd, text);
-    // [SP-FIX-FSYNC] rename 只保证「读者看不到半截」，不保证「内容已经落盘」。
-    //
-    // 原来少了这一步，于是进程被强杀 / 掉电时可能出现：rename 已提交、
-    // 而 .tmp 的内容还停在页缓存里 → 正式文件是 0 字节或旧内容。
-    // 星枢的后台恰好就是「随时可能被系统连锅端」的场景（LIVE_FROZEN、
-    // aa force-stop 都是日常），这不是理论风险。
-    // fsyncSync 在 @ohos.file.fs 里 @since 9，可用。
-    //
-    // 目录项的 fsync（Node 那边 rename 之后还要 fsync(dir)）在 ArkTS 里
-    // 没有对目录 fd 的保证，这里不做；只加文件 fsync 已经消掉最大的一档风险。
-    fs.fsyncSync(f.fd);
+    const f: fs.File = fs.openSync(tmp, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+    try {
+      fs.writeSync(f.fd, text);
+      // [SP-FIX-FSYNC] rename 只保证「读者看不到半截」，不保证「内容已经落盘」。
+      //
+      // 原来少了这一步，于是进程被强杀 / 掉电时可能出现：rename 已提交、
+      // 而 .tmp 的内容还停在页缓存里 → 正式文件是 0 字节或旧内容。
+      // 星枢的后台恰好就是「随时可能被系统连锅端」的场景（LIVE_FROZEN、
+      // aa force-stop 都是日常），这不是理论风险。
+      // fsyncSync 在 @ohos.file.fs 里 @since 9，可用。
+      //
+      // 目录项的 fsync（Node 那边 rename 之后还要 fsync(dir)）在 ArkTS 里
+      // 没有对目录 fd 的保证，这里不做；只加文件 fsync 已经消掉最大的一档风险。
+      fs.fsyncSync(f.fd);
+    } finally {
+      fs.closeSync(f);
+    }
+    fs.renameSync(tmp, path);
+    renamed = true;
   } finally {
-    fs.closeSync(f);
+    if (!renamed) {
+      removeQuietly(tmp);
+    }
   }
-  fs.renameSync(path + '.tmp', path);
 }
 
 /** 删文件但永不抛异常：清理路径不该把主流程带崩 */
@@ -247,6 +365,12 @@ export function parseStatusRaw(raw: string): StatusLoad {
     r.state = LOAD_BROKEN;
     r.detail = '状态文件缺 heartbeatAt 或类型不是数字（拿到 ' + typeof parsed.heartbeatAt + '）';
     return r;
+  }
+  // [SP-FIX-ROUND] 旧版本 worker 写的心跳没有 round 字段，解析出来是 undefined。
+  // 归一成空串，避免它参与比较时出现 `undefined !== '...'` 这种「碰巧也对」的写法
+  // 被后来的人当成可靠依据 —— 这里显式表态：没有 round 就是「不是本轮」。
+  if (typeof parsed.round !== 'string') {
+    parsed.round = '';
   }
   r.state = LOAD_OK;
   r.status = parsed;

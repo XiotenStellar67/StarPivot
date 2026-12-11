@@ -130,12 +130,14 @@ export class HotspotKeepAlive {
       return false;
     }
     try {
-      // 输出里先打 KA_<退出码>，再打结束标记。LocalHdc 收到标记即收尾并把标记之后截掉，
-      // 所以 KA_0 一定留在 out 里，而不用空等 250ms 空闲窗口 —— 45 秒一轮的定时器上
-      // 这点延迟会累积成明显漂移。
+      // [SP-FIX-KA-ECHO] 真机实证：设备侧 shell 会把命令**回显**回来，而哨兵若写在
+      // 命令里（原来的 `echo <PING_MARK>`），回显那一份会先被 indexOf 命中 →
+      // out 变成命令本身，`KA_0` 永远匹配不到 → okRounds 恒为 0，热点照样被系统关掉。
+      // 这里不再自己拼哨兵：把 endMark 传空，由 Gateway.exec 自动补一个
+      // **在命令文本里拆成两段**的随机哨兵，回显撞不上，`KA_$?` 才能留在 out 里。
       const out: string = await HotspotKeepAlive.exec(
-        'ping -c 1 -W 1 ' + ip + ' >/dev/null 2>&1; echo KA_$?; echo ' + PING_MARK,
-        PING_TIMEOUT_MS, PING_MARK);
+        'ping -c 1 -W 1 ' + ip + ' >/dev/null 2>&1; echo KA_$?',
+        PING_TIMEOUT_MS, '');
       return out.indexOf('KA_0') >= 0;
     } catch (e) {
       // ping 失败不是异常路径：通道抖动、热点还没起来都属正常，返回 false 就行
