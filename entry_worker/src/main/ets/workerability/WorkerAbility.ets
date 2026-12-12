@@ -165,12 +165,39 @@ export default class WorkerAbility extends UIAbility {
    */
   onWindowStageCreate(windowStage: window.WindowStage): void {
     console.info('[SP-WORKER] onWindowStageCreate：抹除主窗口');
-    let win: window.Window | null = null;
-    try {
-      win = windowStage.getMainWindowSync();
-    } catch (e) {
-      const err = e as BusinessError;
-      console.warn('[SP-WORKER] 取主窗口失败：' + err.code + ' ' + err.message);
+    // [SP-FIX-1300002] 不能在 onWindowStageCreate 里同步 getMainWindowSync() 就动手。
+    //
+    // 真机日志实测：
+    //   [SP-WORKER] 背景透明失败：1300002
+    //   [SP-WORKER] resize 失败：1300002
+    // 1300002 = 窗口还没建好。同步接口在这个时刻返回的是个尚未 attach 的窗口，
+    // 于是透明/resize/touchable 全线失败 —— 结果就是用户真的能在多任务里看到它。
+    // 改成：异步 getMainWindow() 等到就绪再抹，另加一次延迟复核兜底。
+    windowStage.getMainWindow().then((w: window.Window) => {
+      this.eraseWindow(w);
+    }).catch((e: BusinessError) => {
+      console.warn('[SP-WORKER] 异步取主窗口失败：' + e.code);
+      // 退一步：延迟一点再用同步接口试一次
+      setTimeout(() => {
+        try {
+          this.eraseWindow(windowStage.getMainWindowSync());
+        } catch (e2) {
+          console.warn('[SP-WORKER] 兜底抹窗也失败：' + (e2 as BusinessError).code);
+        }
+      }, 300);
+    });
+    // 首帧渲染后再复核一次：某些机型窗口就绪比 getMainWindow 回调还晚
+    setTimeout(() => {
+      try {
+        this.eraseWindow(windowStage.getMainWindowSync());
+      } catch (e) {
+      }
+    }, 1200);
+  }
+
+  /** 真正的抹窗动作，可被多次调用（幂等） */
+  private eraseWindow(win: window.Window): void {
+    if (win === undefined || win === null) {
       return;
     }
 
