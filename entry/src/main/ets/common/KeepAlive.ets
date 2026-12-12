@@ -42,14 +42,29 @@ const REFRESH_MS: number = 240000;
  * 我们不需要定位，不该为了保活去骗一个定位权限。
  */
 const MODES: string[] = [
-  // [SP-FIX-KEEPMODE] taskKeeping 提到第一位。
-  // dataTransfer 要求持续上报传输进度，网关这种被动监听场景拿不到进度，
-  // 系统会在几十秒内撤任务（真机日志：bundle is not set keep-alive /
-  // HandleOnContinuousTaskStop / continuousTaskCancel）。taskKeeping 是
-  // 「需要长期运行」的合法类型，不需要进度，才是这里该用的。
-  'taskKeeping',
+  // [SP-FIX-KEEPMODE-2] 真机（HarmonyOS 7.0.0.130）实测两种类型都不通，各有各的死法：
+  //
+  //   taskKeeping  → 直接被拒：
+  //     start taskKeeping failed: {"code":9800005,
+  //       "message":"Current device can not request continuous tasks of
+  //        the TASK_KEEPING type."}
+  //
+  //   dataTransfer → 能申请，但要求持续上报传输进度。网关是被动监听、多数时间
+  //     没有流量，系统几十秒内判定「假装传输」并撤销：
+  //     foundation/KeepAlive: bundle is not set keep-alive
+  //     HandleOnContinuousTaskStop: no subscriber, taskId:135
+  //
+  // 所以按「系统愿意给」的优先级重排，交给运行时逐个试，谁通过就用谁：
+  //   multiDeviceConnection —— 不需要媒体、不需要真实流量，最容易过验证
+  //   audioPlayback         —— 需要 AVPlayer 真播放（可播静音），通过率最高
+  //   location              —— 需要定位权限且真在定位
+  //   dataTransfer          —— 保留兜底
+  //   taskKeeping           —— 放最后（多数新机型直接拒）
   'multiDeviceConnection',
-  'dataTransfer'
+  'audioPlayback',
+  'location',
+  'dataTransfer',
+  'taskKeeping'
 ];
 
 export type KeepListener = (running: boolean, mode: string, msg: string) => void;

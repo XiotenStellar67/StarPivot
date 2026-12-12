@@ -65,9 +65,17 @@
         // 真机上表现就是「点了激活后台，几秒后自己没了」。
         // taskKeeping 才是「我需要长期活着」这个场景的合法类型，放在第一位；
         // dataTransfer 留作兜底（真有传输时它更稳）。
+        // [SP-FIX-KEEPMODE-2] 声明多个候选。真机 HarmonyOS 7.0.0.130 上：
+        //   taskKeeping  → 9800005 直接被拒（设备不允许第三方申请）
+        //   dataTransfer → 能申请但要求持续上报传输进度，网关没流量就被撤
+        // module.json5 里没声明的类型，startBackgroundRunning 一定失败，
+        // 所以这里把运行时可能试到的类型全部声明。
         "backgroundModes": [
-          "taskKeeping",
-          "dataTransfer"
+          "multiDeviceConnection",
+          "audioPlayback",
+          "location",
+          "dataTransfer",
+          "taskKeeping"
         ]
       }
     ]
