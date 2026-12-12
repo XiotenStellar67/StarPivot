@@ -8,6 +8,8 @@ node_modules/
 .idea/
 dist/
 dist-*/
+dist-debug/
+*.bak-*
 .ohos/
 
 # 本机配置与签名材料（切勿提交）

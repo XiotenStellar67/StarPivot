@@ -1,5 +1,8 @@
 {
   "app": {
+    // [SP-FIX-DEBUG-RUN] 留空 = 由 DevEco「Project Structure > Signing Configs」
+    // 自动填写（它会写加密后的 storePassword）。命令行构建请用 ./build-release.sh，
+    // 它绕开 hvigor 的 SignHap，自己调 hap-sign-tool 签名。
     "signingConfigs": [],
     "products": [
       {
