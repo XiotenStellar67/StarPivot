@@ -91,9 +91,34 @@ export const ACC_PRESETS: AccPreset[] = [
   { name: '橙红', color: '#FF8A4C' }
 ];
 
-/** 一级导航：0 概览 / 1-7 功能子页 / 8 接口 / 9 关于。宽屏走左侧栏全列，窄屏走底栏前四组 */
-export const NAV_LABELS: string[] = ['屏幕', '进程', '文件', '应用', '解锁', '诊断', '终端', '连接', '关于'];
-export const NAV_SUBS: string[] = ['截屏与注入', '进程管理', '文件读写', '应用管理', '亮屏解锁', '诊断自查', 'shell 终端', '端口与令牌', '版本与作者'];
+/**
+ * 一级导航（重构后：6 个入口，一层到底）。
+ *
+ * 旧结构是「3 个顶层 Tab，其中『功能』里再放 7 个横向 chip」——
+ * 等于把最常用的截屏/进程/文件锁在两层之后，手机上要先点 Tab 再点 chip，
+ * 而且 chip 排到第 6 个就得横滑才看得见。放在 NAV_LABELS 里的 9 项还混了
+ * 两种层级（前 7 个是子页、后 2 个是顶层），渲染处只能写 slice(0,7) 硬扛，
+ * 加一项就错位。
+ *
+ * 现在统一成一层：
+ *   0 总览   — 连接状态、设备概况、高频入口（新写）
+ *   1 屏幕   — 截屏与注入
+ *   2 设备   — 进程 + 应用（合并：都是「设备上跑着的东西」）
+ *   3 文件   — 浏览与读写
+ *   4 终端   — shell
+ *   5 设置   — 连接、解锁、诊断、关于（合并低频项，不再各占一个主位）
+ *
+ * 规律：越常用越靠前，合并只发生在「用户心里本来就是一件事」的项之间。
+ */
+export const NAV_LABELS: string[] = ['总览', '屏幕', '设备', '文件', '终端', '设置'];
+export const NAV_SUBS: string[] = [
+  '状态与快捷入口',
+  '截屏与注入',
+  '进程与应用',
+  '文件读写',
+  'shell 终端',
+  '连接、解锁与诊断'
+];
 
 export function applyThemeColors(bgIdx: number, accIdx: number): void {
   const bp: BgPreset = BG_PRESETS[bgIdx >= 0 && bgIdx < BG_PRESETS.length ? bgIdx : 0];

@@ -38,6 +38,20 @@
         "exported": true,
         "startWindowIcon": "$media:appicon_pivot",
         "startWindowBackground": "$color:start_window_background",
+        // [SP-FIX-NO-MISSION] 不进任务列表（最近任务/多任务界面）。
+        //
+        // 这个字段才是真正管「多任务界面显示不显示」的开关，之前只在注释里
+        // 写了「不在任务栈里显示卡片」却没配它，等于默认 false —— 于是 worker
+        // 一直挂在多任务界面上，用户顺手一滑就把它划掉了，网关跟着断。
+        //
+        // 与下面「不调 loadContent、不建窗口」是两件不同的事：
+        //   · 不建窗口 → 屏幕上没有界面；
+        //   · excludeFromMissions → 任务列表里没有卡片。
+        // 只做前者，进程仍然带着一个可被划掉的最近任务条目。
+        "excludeFromMissions": true,
+        // 单实例：`aa start` 可能被反复调用（主应用每次冷启都可能拉起一次），
+        // 多实例会各持一份长时任务与网关端口，端口上第二个必然绑不上。
+        "launchType": "singleton",
         // 无 UI：不在任务栈里显示卡片，但仍是合法 UIAbility，
         // 因而可以用 `aa start` 拉起（`aa test` 只对测试模块有效）
         "backgroundModes": [

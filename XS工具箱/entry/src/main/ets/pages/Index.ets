@@ -26,8 +26,10 @@ struct Index {
   @State authProbing: boolean = false;
   @State authSummary: string = '';
   @State authDenied: string = '';
-  /** 「功能」页内的子页选择：0 屏幕 / 1 进程 / 2 文件 / 3 应用 / 4 解锁 / 5 诊断 / 6 终端 */
-  @State funcSel: number = 0;
+  /** 设备页分段：0 进程 / 1 应用 */
+  @State devSeg: number = 0;
+  /** 设置页分段：0 连接 / 1 解锁 / 2 诊断 / 3 关于 */
+  @State setSeg: number = 0;
   /** 沉浸式：状态栏、底部手势条各占多高（vp），由系统安全区实时算出 */
   @State winDbg: string = '';
   @State insTop: number = 0;
@@ -63,7 +65,6 @@ struct Index {
   @State hdcPath: string = '';
   @State logs: string[] = [];
   @State ident: string = '';
-  @State devInfo: string = '';
   @State devOpen: boolean = false;
 
   @State shot: string = '';
@@ -768,32 +769,26 @@ struct Index {
     this.saveUiCfg();
   }
 
-  /** 导航位置：0-6 = 功能页六个子页 / 7 = 连接 / 8 = 关于 */
+  /**
+   * 导航位置就是 curTab 本身。
+   *
+   * 旧版是「curTab 只有 0/1/2，再叠一个 funcSel 表示 7 个子页」，
+   * 于是 navIndex() 得把两套状态拼成一个 0-8 的序号，goto() 还得反着拆回去。
+   * 现在一层到底，不再有第二套状态，也就不需要翻译。
+   */
   private navIndex(): number {
-    if (this.curTab === 0) {
-      return this.funcSel;
-    }
-    if (this.curTab === 1) {
-      return 7;
-    }
-    return 8;
+    return this.curTab;
   }
 
   private navTitle(): string {
-    return NAV_LABELS[this.navIndex()];
+    const i: number = this.curTab;
+    return (i >= 0 && i < NAV_LABELS.length) ? NAV_LABELS[i] : NAV_LABELS[0];
   }
 
-  /** 侧栏、底栏、概览入口共用 */
+  /** 侧栏、底栏、总览页的快捷入口共用 */
   private goto(n: number): void {
-    if (n >= 0 && n <= 6) {
-      this.pickFunc(n);
-      if (this.curTab !== 0) {
-        this.switchTab(0);
-      }
-    } else if (n === 7) {
-      this.switchTab(1);
-    } else {
-      this.switchTab(2);
+    if (n >= 0 && n < NAV_LABELS.length) {
+      this.switchTab(n);
     }
   }
 
@@ -807,6 +802,9 @@ struct Index {
       return;
     }
     this.curTab = i;
+    // 首次进入才拉数据：一进来就并发打六条请求，弱网下全部排队，
+    // 反而比按需加载慢。这里只在该页确实还空着时拉一次。
+    this.warmTab(i);
     if (!this.animOn) {
       this.pageAlpha = 1;
       return;
@@ -817,24 +815,24 @@ struct Index {
     });
   }
 
-  private switchFunc(i: number): void {
-    if (this.funcSel === i) {
-      return;
-    }
-    this.funcSel = i;
-  }
-
   /** 子页首次进入才拉数据，避免一进功能页就并发打六条请求 */
-  private pickFunc(i: number): void {
-    this.switchFunc(i);
-    if (i === 1 && this.processes.length === 0) {
-      this.loadProcess();
+  /**
+   * 进入某页时的按需预热。索引与 NAV_LABELS 对齐：
+   *   0 总览 / 1 屏幕 / 2 设备 / 3 文件 / 4 终端 / 5 设置
+   * 总览页自己要拉连接状态，交给它自己的 aboutToAppear 处理，这里不管。
+   */
+  private warmTab(i: number): void {
+    if (i === 2) {
+      // 设备页 = 进程 + 应用，两段都空就都拉一次
+      if (this.processes.length === 0) {
+        this.loadProcess();
+      }
+      if (this.apps.length === 0) {
+        this.doAppList();
+      }
     }
-    if (i === 2 && this.fileItems.length === 0) {
+    if (i === 3 && this.fileItems.length === 0) {
       this.loadDir();
-    }
-    if (i === 3 && this.apps.length === 0) {
-      this.doAppList();
     }
   }
   /** shell 参数安全引用（与 Gateway 内同名逻辑一致，避免路径里带引号/美元符把命令拼歪） */
@@ -1646,58 +1644,33 @@ struct Index {
 
   /** 功能页正文：1.2.2 起工具能力下放到「XS工具箱」，星枢本体只保留终端 */
   /** 窄屏：功能页顶部一排横向 chip，替代宽屏才有的侧栏 */
-  @Builder FuncChips() {
-    Scroll() {
-      Row({ space: 8 }) {
-        ForEach(NAV_LABELS.slice(0, 7), (t: string, i: number) => {
-          Text(t)
-            .fontSize(fsz(12))
-            .fontWeight(this.funcSel === i ? FontWeight.Bold : FontWeight.Normal)
-            .fontColor(this.funcSel === i ? ON_ACCENT : MUTED)
-            .padding({ left: 14, right: 14, top: 7, bottom: 7 })
-            .backgroundColor(this.funcSel === i ? ACCENT : CARD2)
-            .borderRadius(16)
-            .onClick(() => {
-              this.pickFunc(i);
-            })
-        }, (t: string, i: number) => t + i.toString())
-      }
-      .padding({ left: 16, right: 16, top: 10, bottom: 10 })
-    }
-    .scrollable(ScrollDirection.Horizontal)
-    .scrollBar(BarState.Off)
-    .width('100%')
-  }
-
+  /**
+   * 页面正文分发：一层到底的 6 个入口。
+   *
+   * 旧版这里是 FuncChips（横滑 chip）+ FuncBody（再按 funcSel 分发 7 个子页），
+   * 也就是说「进文件页」要先点功能 Tab 再点 chip，chip 排到第 6 个还得横滑。
+   * 一层导航后这两层都去掉：点底栏/侧栏的那一下，就是最终目的地。
+   */
   @Builder FuncBody() {
     Column() {
-      if (!this.wide) {
-        this.FuncChips()
+      if (this.curTab === 0) {
+        this.HomeTab()
+      } else if (this.curTab === 1) {
+        this.ScreenTab()
+      } else if (this.curTab === 2) {
+        this.DevicesTab()
+      } else if (this.curTab === 3) {
+        this.FileTab()
+      } else if (this.curTab === 4) {
+        this.TermTab()
+      } else {
+        this.SettingsTab()
       }
-
-      Column() {
-        if (this.funcSel === 0) {
-          this.ScreenTab()
-        } else if (this.funcSel === 1) {
-          this.ProcessTab()
-        } else if (this.funcSel === 2) {
-          this.FileTab()
-        } else if (this.funcSel === 3) {
-          this.AppTab()
-        } else if (this.funcSel === 4) {
-          this.UnlockTab()
-        } else if (this.funcSel === 5) {
-          this.DiagTab()
-        } else {
-          this.TermTab()
-        }
-      }
-      .width('100%')
-      .layoutWeight(1)
     }
     .width('100%')
     .height('100%')
   }
+
   /** 宽屏左侧栏的一项 */
   @Builder RailItem(i: number, label: string) {
     Row({ space: 8 }) {
@@ -1736,17 +1709,11 @@ struct Index {
 
       Divider().color(LINE).strokeWidth(1).opacity(0.6)
 
-      // 九个入口按剩余高度等距散开，不挤在顶部
+      // 入口同样由 NAV_LABELS 驱动
       Column({ space: 6 }) {
-        this.RailItem(0, '屏幕')
-        this.RailItem(1, '进程')
-        this.RailItem(2, '文件')
-        this.RailItem(3, '应用')
-        this.RailItem(4, '解锁')
-        this.RailItem(5, '诊断')
-        this.RailItem(6, '终端')
-        this.RailItem(7, '连接')
-        this.RailItem(8, '关于')
+        ForEach(NAV_LABELS, (t: string, i: number) => {
+          this.RailItem(i, t)
+        }, (t: string, i: number) => 'rail' + i.toString())
       }
       .width('100%')
       .layoutWeight(1)
@@ -1764,13 +1731,8 @@ struct Index {
   /** 当前页正文，宽屏下居中并限制最大宽度，2K 平板不会把卡片拉成一条 */
   @Builder PageBody() {
     Column() {
-      if (this.curTab === 0) {
-        this.FuncBody()
-      } else if (this.curTab === 1) {
-        this.ConnTab()
-      } else {
-        this.AboutTab()
-      }
+      // 一层导航：FuncBody 自己按 curTab 分发到 6 个页面
+      this.FuncBody()
     }
     .width('100%')
     .height('100%')
@@ -1819,6 +1781,281 @@ struct Index {
     .backgroundColor(BG)
     .border({ width: { bottom: 1 }, color: LINE })
   }
+  /**
+   * 总览页：打开应用先看见「通不通、对着谁、能干什么」。
+   *
+   * 旧版没有这一页 —— 进来直接是截屏页，用户不知道网关连没连上、
+   * 当前设备是哪台、别的功能在哪。重构后把这三件事放首屏：
+   *   状态条（连接 / 设备 / 通道）
+   *   设备概况（可展开看原始串）
+   *   高频入口（屏幕 / 文件 / 终端 / 设备，点了直达）
+   */
+  /** 详情行：左标签右值，值可省略号 */
+  @Builder KvRow(k: string, v: string) {
+    Row({ space: 8 }) {
+      Text(k).fontSize(fsz(10.5)).fontColor(MUTED).width(56)
+      Text(v)
+        .fontSize(fsz(10.5)).fontFamily('monospace').fontColor(TEXT)
+        .layoutWeight(1).maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+    }
+    .width('100%')
+  }
+
+  @Builder HomeTab() {
+    Scroll() {
+      Column({ space: 14 }) {
+        // ---- 连接状态 ----
+        Column({ space: 10 }) {
+          Row({ space: 8 }) {
+            Row().width(8).height(8).borderRadius(4)
+              .backgroundColor(this.brokerOk ? ACCENT : '#FF7A6B')
+            Text(this.brokerOk ? '网关在线' : '网关离线')
+              .fontSize(fsz(15)).fontWeight(FontWeight.Bold)
+              .fontColor(this.brokerOk ? TEXT : '#FF7A6B')
+            Blank()
+            Text(this.channel)
+              .fontSize(fsz(10.5)).fontColor(MUTED)
+              .padding({ left: 9, right: 9, top: 3, bottom: 3 })
+              .backgroundColor(CARD2).borderRadius(9)
+          }
+          .width('100%')
+
+          if (!this.brokerOk) {
+            Text('星枢中枢没在跑。到主应用「接口」页开启本地网关，'
+              + '再把令牌复制到「设置 → 连接」里，这个工具才有得用。')
+              .fontSize(fsz(11)).fontColor(MUTED).lineHeight(fsz(17))
+              .width('100%')
+          }
+
+          Row({ space: 16 }) {
+            Column({ space: 2 }) {
+              Text('中枢').fontSize(fsz(10)).fontColor(MUTED)
+              Text(this.sn.length > 0 ? this.sn : '—')
+                .fontSize(fsz(12)).fontColor(TEXT).maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
+
+            Column({ space: 2 }) {
+              Text('能力').fontSize(fsz(10)).fontColor(MUTED)
+              Text(this.capCount >= 0 ? (String(this.capCount) + ' 项已放行') : '未取到')
+                .fontSize(fsz(12)).fontColor(TEXT).maxLines(1)
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
+          }
+          .width('100%')
+
+          if (this.ident.length > 0) {
+            Text(this.ident)
+              .fontSize(fsz(10.5)).fontFamily('monospace').fontColor(MUTED)
+              .width('100%').maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+        }
+        .width('100%')
+        .padding(14)
+        .backgroundColor(CARD)
+        .borderRadius(16)
+        .border({ width: 1, color: LINE })
+
+        // ---- 高频入口 ----
+        Text('常用').fontSize(fsz(11)).fontColor(MUTED).width('100%')
+
+        Grid() {
+          ForEach([
+            ['屏幕', '截屏 · 点按注入', 1],
+            ['设备', '进程 · 应用', 2],
+            ['文件', '浏览 · 读写', 3],
+            ['终端', 'shell 命令', 4]
+          ], (it: (string | number)[], i: number) => {
+            GridItem() {
+              Column({ space: 4 }) {
+                Text(it[0] as string)
+                  .fontSize(fsz(14)).fontWeight(FontWeight.Bold).fontColor(TEXT)
+                Text(it[1] as string)
+                  .fontSize(fsz(10)).fontColor(MUTED).maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+              }
+              .alignItems(HorizontalAlign.Start)
+              .width('100%')
+              .padding(13)
+              .backgroundColor(CARD2)
+              .borderRadius(14)
+              .border({ width: 1, color: LINE })
+              .onClick(() => {
+                this.goto(it[2] as number);
+              })
+            }
+          }, (it: (string | number)[], i: number) => 'home' + i.toString())
+        }
+        .columnsTemplate('1fr 1fr')
+        .columnsGap(10)
+        .rowsGap(10)
+        .width('100%')
+        .height(132)
+
+        // ---- 运行详情 ----
+        Column({ space: 8 }) {
+          Row({ space: 8 }) {
+            Text('运行详情')
+              .fontSize(fsz(13)).fontWeight(FontWeight.Bold).fontColor(TEXT)
+              .layoutWeight(1)
+            Text(this.devOpen ? '收起' : '展开')
+              .fontSize(fsz(11)).fontColor(ACCENT)
+              .onClick(() => {
+                this.devOpen = !this.devOpen;
+              })
+          }
+          .width('100%')
+
+          if (this.devOpen) {
+            Column({ space: 5 }) {
+              this.KvRow('地址', this.ident.length > 0 ? this.ident : '未连接')
+              this.KvRow('版本', this.appVer.length > 0 ? ('v' + this.appVer) : '—')
+              this.KvRow('能力', this.capCount >= 0 ? (String(this.capCount) + ' 项') : '未取到')
+              this.KvRow('令牌', Api.token.length > 0 ? '已填写' : '未填写')
+            }
+            .width('100%')
+
+            if (this.logs.length > 0) {
+              Text('最近事件')
+                .fontSize(fsz(10)).fontColor(MUTED).width('100%')
+                .margin({ top: 4 })
+              ForEach(this.logs.slice(0, 3), (l: string, i: number) => {
+                Text(l)
+                  .fontSize(fsz(10)).fontFamily('monospace').fontColor(MUTED)
+                  .width('100%').maxLines(2)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+              }, (l: string, i: number) => 'lg' + i.toString())
+            }
+          }
+        }
+        .width('100%')
+        .padding(14)
+        .backgroundColor(CARD)
+        .borderRadius(16)
+        .border({ width: 1, color: LINE })
+
+        // ---- 授权自检 ----
+        if (this.authSummary.length > 0 || this.authDenied.length > 0) {
+          Column({ space: 6 }) {
+            Text('授权自检').fontSize(fsz(12)).fontWeight(FontWeight.Bold).fontColor(TEXT)
+            if (this.authSummary.length > 0) {
+              Text(this.authSummary).fontSize(fsz(10.5)).fontColor(MUTED).lineHeight(fsz(16))
+            }
+            if (this.authDenied.length > 0) {
+              Text(this.authDenied).fontSize(fsz(10.5)).fontColor('#FFB86B').lineHeight(fsz(16))
+            }
+          }
+          .alignItems(HorizontalAlign.Start)
+          .width('100%')
+          .padding(14)
+          .backgroundColor(CARD)
+          .borderRadius(16)
+          .border({ width: 1, color: LINE })
+        }
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, top: 12, bottom: 24 })
+    }
+    .width('100%')
+    .height('100%')
+    .scrollBar(BarState.Off)
+  }
+
+  /**
+   * 设备页：进程与应用合成一页。
+   *
+   * 合并的理由很实际 —— 用户想「看看这台设备」时，进程和应用的边界对他是模糊的：
+   * 想知道某个东西在不在跑，可能先翻进程也可能先翻应用列表。分成两个平级入口，
+   * 等于逼他先猜该去哪一页。同页分段，换段零成本。
+   */
+  @Builder DevicesTab() {
+    Column({ space: 10 }) {
+      Row({ space: 8 }) {
+        ForEach(['进程', '应用'], (t: string, i: number) => {
+          Text(t)
+            .fontSize(fsz(12))
+            .fontWeight(this.devSeg === i ? FontWeight.Bold : FontWeight.Normal)
+            .fontColor(this.devSeg === i ? ON_ACCENT : MUTED)
+            .padding({ left: 16, right: 16, top: 7, bottom: 7 })
+            .backgroundColor(this.devSeg === i ? ACCENT : CARD2)
+            .borderRadius(14)
+            .onClick(() => {
+              this.devSeg = i;
+              this.warmTab(2);
+            })
+        }, (t: string, i: number) => 'seg' + i.toString())
+        Blank()
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, top: 10 })
+
+      Column() {
+        if (this.devSeg === 0) {
+          this.ProcessTab()
+        } else {
+          this.AppTab()
+        }
+      }
+      .width('100%')
+      .layoutWeight(1)
+    }
+    .width('100%')
+    .height('100%')
+  }
+
+  /**
+   * 设置页：连接、解锁、诊断、关于合并。
+   *
+   * 这四项原来各占一个一级入口，加起来比常用功能还多 —— 但它们都是
+   * 「配一次就不动」的东西。合成一页分段，把主位让给真正每天要用的功能。
+   */
+  @Builder SettingsTab() {
+    Column({ space: 10 }) {
+      Scroll() {
+        Row({ space: 8 }) {
+          ForEach(['连接', '解锁', '诊断', '关于'], (t: string, i: number) => {
+            Text(t)
+              .fontSize(fsz(12))
+              .fontWeight(this.setSeg === i ? FontWeight.Bold : FontWeight.Normal)
+              .fontColor(this.setSeg === i ? ON_ACCENT : MUTED)
+              .padding({ left: 15, right: 15, top: 7, bottom: 7 })
+              .backgroundColor(this.setSeg === i ? ACCENT : CARD2)
+              .borderRadius(14)
+              .onClick(() => {
+                this.setSeg = i;
+              })
+          }, (t: string, i: number) => 'setseg' + i.toString())
+        }
+        .padding({ left: 16, right: 16, top: 10 })
+      }
+      .scrollable(ScrollDirection.Horizontal)
+      .scrollBar(BarState.Off)
+      .width('100%')
+      .flexShrink(0)
+
+      Column() {
+        if (this.setSeg === 0) {
+          this.ConnTab()
+        } else if (this.setSeg === 1) {
+          this.UnlockTab()
+        } else if (this.setSeg === 2) {
+          this.DiagTab()
+        } else {
+          this.AboutTab()
+        }
+      }
+      .width('100%')
+      .layoutWeight(1)
+    }
+    .width('100%')
+    .height('100%')
+  }
+
   @Builder ScreenTab() {
     Scroll() {
       Column({ space: 12 }) {
@@ -3367,9 +3604,10 @@ struct Index {
   }
   @Builder TabBar() {
     Row() {
-      this.TabItem(0, '功能')
-      this.TabItem(1, '连接')
-      this.TabItem(2, '关于')
+      // 由 NAV_LABELS 驱动，加一级入口不用再改这里
+      ForEach(NAV_LABELS, (t: string, i: number) => {
+        this.TabItem(i, t)
+      }, (t: string, i: number) => 'tab' + i.toString())
     }
     .width('100%')
     .height(56 + this.insBot)

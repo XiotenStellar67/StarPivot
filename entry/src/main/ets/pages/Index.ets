@@ -545,6 +545,9 @@ struct Index {
     // 且没有任何提示 —— 这类失效最难查。复位成本为零，直接做掉。
     this.disposed = false;
     this.startBgPoll();
+    // [SP-FIX-AUTH-GLOBAL] 授权队列从进前台就盯：外部调用随时可能来，
+    // 不能等用户切到授权页才开工。
+    this.startAuthPoll();
     this.refreshBackground();
     this.reconcileKeepOnShow();
   }
@@ -579,6 +582,9 @@ struct Index {
 
   onPageHide(): void {
     this.stopBgPoll();
+    // 退到后台就没必要再轮询：既没人看得到弹窗，也白耗电。
+    // 回到前台时 onPageShow 会重新启动，队列里的请求还在（60 秒内都算有效）。
+    this.stopAuthPoll();
   }
 
   private openSettings(): void {
@@ -1914,12 +1920,16 @@ private async doBgInstall(): Promise<void> {
       return;
     }
     this.curTab = i;
-    // [SP-AUTH] 授权页才轮询待确认队列；离开就停，别让计时器在后台空跑
-    if (i === 4) {
-      this.startAuthPoll();
-    } else {
-      this.stopAuthPoll();
-    }
+    // [SP-FIX-AUTH-GLOBAL] 授权轮询不再绑定授权页。
+    //
+    // 原来的写法是「只在第 4 个 Tab 轮询，离开就停」，后果很严重：
+    // 用户在屏幕/进程/文件页时，外部应用来调用 → authGate 判 need-approval →
+    // 入队 + 回 403，但界面这边没有任何人在读队列，弹窗永远不出现。
+    // 用户只会看到「对方一直超时」，而他根本不知道有请求在等。
+    // 授权是要人点头的东西，不能要求用户先摸到那个页面才可能看见。
+    //
+    // 现在改为：只要页面在前台就轮询（onPageShow 起、onPageHide 停），
+    // 弹窗由 build() 里的全局浮层负责，与当前停在哪个 Tab 无关。
     // 切页时顶栏回到透明态，否则新页面还没滚动就顶着胶囊
     this.resetNavScroll();
     if (i !== 2) {
@@ -1943,7 +1953,12 @@ private async doBgInstall(): Promise<void> {
   //     每次调用仍弹窗要人点一次 —— 这是「手动批准」的实质；
   //   · 拒绝也记账，用户能在审计里看见「谁被我拒过」，避免无感放行。
 
-  /** 授权页进入时启动轮询；离开时停 */
+  /**
+   * 授权队列轮询：进前台就起，退后台就停（与授权页无关）。
+   *
+   * 间隔 1000ms。待批请求 60 秒作废，2 秒一轮的延迟放在「人已经站在面前
+   * 等你点头」这件事上没有必要；1 秒足够跟手，又不至于空转太凶。
+   */
   private startAuthPoll(): void {
     if (this.authTimer >= 0) {
       return;
@@ -1954,7 +1969,7 @@ private async doBgInstall(): Promise<void> {
         return;
       }
       this.refreshAuth();
-    }, 2000);
+    }, 1000);
   }
 
   private stopAuthPoll(): void {
@@ -5085,6 +5100,52 @@ private async doBgInstall(): Promise<void> {
   }
 
   /** 主页面 */
+  /**
+   * [SP-FIX-AUTH-GLOBAL] 全局授权浮层。
+   *
+   * 为什么不能只在授权页弹：授权是「外部应用正在等这个人点头」，
+   * 而用户此刻可能停在屏幕页、进程页、终端页 —— 任何位置。
+   * 要求他先摸到第 4 个 Tab 才可能看见请求，等于把授权做成了
+   * 「只有已经知道的人才能发现」，这不是授权，是碰运气。
+   *
+   * 浮层盖在 Shell 之上（build 里最后一个孩子），与当前 Tab 无关。
+   * 授权页自己那份卡片保留：那里是「集中管理」的入口，能看历史与撤销，
+   * 而这里只解决「此刻必须让用户知道」。
+   */
+  @Builder AuthGlobalOverlay() {
+    Stack() {
+      // 遮罩：故意不响应点击 —— 误触关掉就等于替用户拒了一次，
+      // 而调用方那边只会看到莫名其妙超时。
+      Column()
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#B3000000')
+
+      Column({ space: 0 }) {
+        // 倒计时：请求 60 秒就作废，不告诉用户的话他慢慢选完会扑空
+        if (this.authAsk !== null) {
+          Row({ space: 8 }) {
+            Row().width(6).height(6).borderRadius(3)
+              .backgroundColor(this.riskColor(this.capRiskOf(this.authAsk.cap)))
+            Text('外部调用正在等待你的批准')
+              .fontSize(this.sz(11)).fontColor(this.th.muted).layoutWeight(1)
+            Text(this.fmtLeft(this.authAsk.expireAt) + ' 后失效')
+              .fontSize(this.sz(10.5)).fontColor('#FFB86B')
+          }
+          .width('100%')
+          .padding({ left: 4, right: 4, bottom: 8 })
+        }
+
+        this.AuthAskCard()
+      }
+      .width('92%')
+      .constraintSize({ maxWidth: 430 })
+    }
+    .width('100%')
+    .height('100%')
+    .zIndex(90)
+  }
+
   @Builder AuthTab() {
     Scroll(this.authScroller) {
       Column({ space: 14 }) {
@@ -5648,6 +5709,13 @@ private async doBgInstall(): Promise<void> {
 
       if (this.showSettings) {
         this.SettingsPanel()
+      }
+
+      // [SP-FIX-AUTH-GLOBAL] 有待批请求就全局盖一层，不管现在停在哪个 Tab。
+      // 授权页自己那份卡片仍然保留（在 Tab 4 里），那里能看历史、撤销已有授权；
+      // 这里只保证「请求来了，人一定看得见」。
+      if (this.authAsk !== null) {
+        this.AuthGlobalOverlay()
       }
     }
     .width('100%')
