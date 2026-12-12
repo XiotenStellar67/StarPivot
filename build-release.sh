@@ -103,6 +103,17 @@ else
   echo "   ⚠ 未找到 XS工具箱未签名产物（在 ASCII 路径下构建后需拷回）" >&2
 fi
 
+echo "== 6/6 打 .app 容器（中枢 + 后台模块一次装完）"
+APP_OUT="$DIST/StarPivot-$VNAME-signed.app"
+if [[ -f "$DIST/worker-$VNAME.hap" ]]; then
+  python3 "$PROJ/tools/pack-app.py" \
+    --entry  "$MAIN_OUT" \
+    --worker "$DIST/worker-$VNAME.hap" \
+    --out    "$APP_OUT"
+else
+  echo "   ⚠ worker 缺失，跳过 .app" >&2
+fi
+
 echo
 echo "== 校验"
 for f in "$DIST"/StarPivot-"$VNAME"-signed.hap "$DIST"/worker-"$VNAME".hap; do
@@ -113,6 +124,6 @@ done
 
 echo
 echo "== 生成 SHA256SUMS"
-cd "$DIST" && sha256sum *.hap > SHA256SUMS.txt && cat SHA256SUMS.txt
+cd "$DIST" && sha256sum *.hap *.app > SHA256SUMS.txt && cat SHA256SUMS.txt
 echo
 echo "产物目录：$DIST"
