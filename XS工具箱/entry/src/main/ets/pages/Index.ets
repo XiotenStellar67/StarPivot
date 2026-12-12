@@ -34,6 +34,13 @@ interface Rel {
   broker?: boolean;
   keepAlive?: string;
   port?: number;
+  /** [SP-AUTH] /v1/auth/self 的回包里带总开关状态 */
+  enabled?: boolean;
+  /** 已分类端点数量，自检时顺带展示覆盖率 */
+  classified?: number;
+  /** 403 回包里的能力名与请求 id */
+  capLabel?: string;
+  requestId?: string;
 }
 
 interface ProcessItem {
@@ -69,7 +76,10 @@ async function callApi(path: string, body: string, timeout: number = 30000): Pro
   const req = http.createHttp();
   const hd: Record<string, string> = {
     'Content-Type': 'application/json',
-    'X-StarPivot-Token': API_TOKEN
+    'X-StarPivot-Token': API_TOKEN,
+    // [SP-AUTH] 自报身份：星枢的授权弹窗靠这个显示「谁在申请」。
+    // 这只是声明，不是凭证 —— 星枢对它的可信度有明确标注。
+    'X-StarPivot-Caller': 'XS工具箱'
   };
   const opt: http.HttpRequestOptions = {
     method: http.RequestMethod.POST,
@@ -88,6 +98,29 @@ async function callApi(path: string, body: string, timeout: number = 30000): Pro
       req.destroy();
       const bad: Rel = { ok: false, code: 401, error: '令牌不匹配（401），请回星枢「接口」页重新复制' };
       return bad;
+    }
+    // [SP-AUTH] 403 = 星枢要求授权。后端已经写好给人看的中文提示（含能力名与操作指引），
+    // 直接透传比在客户端另编一句更准 —— 客户端不知道对方的分组表长什么样。
+    if (res.responseCode === 403) {
+      req.destroy();
+      let why: string = '';
+      let cap: string = '';
+      try {
+        const o: Record<string, string> = JSON.parse(txt) as Record<string, string>;
+        const e: string | undefined = o['error'];
+        const c: string | undefined = o['capLabel'];
+        why = typeof e === 'string' ? e : '';
+        cap = typeof c === 'string' ? c : '';
+      } catch (e) {
+      }
+      const denied: Rel = {
+        ok: false,
+        code: 403,
+        error: (why.length > 0 ? why
+          : ('未被授权调用（' + (cap.length > 0 ? cap : path) + '），请到星枢「授权」页批准后重试'))
+          + '\n（本次操作未执行）'
+      };
+      return denied;
     }
   } catch (e) {
     req.destroy();
@@ -521,6 +554,10 @@ function applyThemeColors(bgIdx: number, accIdx: number): void {
 @Component
 struct Index {
   @State curTab: number = 0;
+  // [SP-AUTH] 授权自检结果
+  @State authProbing: boolean = false;
+  @State authSummary: string = '';
+  @State authDenied: string = '';
   /** 「功能」页内的子页选择：0 屏幕 / 1 进程 / 2 文件 / 3 应用 / 4 解锁 / 5 诊断 / 6 终端 */
   @State funcSel: number = 0;
   /** 沉浸式：状态栏、底部手势条各占多高（vp），由系统安全区实时算出 */
@@ -3651,6 +3688,59 @@ struct Index {
     .padding({ left: 16, right: 16, top: 12, bottom: 12 })
     .alignItems(HorizontalAlign.Start)
   }
+  /**
+   * [SP-AUTH] 授权自检。
+   *
+   * 问 /v1/auth/self 拿分组表与总开关状态；再逐个探一个「代表性端点」，
+   * 从 403 与 200 的差别反推哪些分组已经放行。
+   * 不直接调 /v1/auth/list —— 那属于 auth_admin 分组且逐次确认，
+   * 自检本身不该给用户弹一串确认框。
+   */
+  private async probeAuth(): Promise<void> {
+    if (this.authProbing) {
+      return;
+    }
+    this.authProbing = true;
+    this.authSummary = '';
+    this.authDenied = '';
+    try {
+      const self: Rel = await callApi('/v1/auth/self', '{}');
+      if (self.ok !== true) {
+        this.authSummary = self.error !== undefined && self.error.length > 0
+          ? self.error : '星枢没有响应授权查询，请确认已升级到支持授权的版本';
+        this.authProbing = false;
+        return;
+      }
+      const enabled: boolean = self.enabled === true;
+      const denied: string[] = [];
+      // 代表端点 → 汇报用的能力名
+      const probes: string[][] = [
+        ['/v1/device', '设备信息'],
+        ['/v1/process/list', '进程查询'],
+        ['/v1/file/list', '读取文件'],
+        ['/v1/app/list', '应用信息'],
+        ['/v1/screen/capture', '读取屏幕']
+      ];
+      for (let i = 0; i < probes.length; i++) {
+        const r: Rel = await callApi(probes[i][0], '{"path":"/","width":16}', 12000);
+        if (r.code === 403) {
+          denied.push(probes[i][1]);
+        }
+      }
+      if (!enabled) {
+        this.authSummary = '星枢的调用授权总开关处于关闭状态 —— 此时所有外部调用都会被拒绝。';
+      } else if (denied.length === 0) {
+        this.authSummary = '已获得基础只读能力授权：设备信息、进程、文件、应用、屏幕截图均可正常调用。';
+      } else {
+        this.authSummary = '部分能力尚未获准，其余可用。';
+      }
+      this.authDenied = denied.join('、');
+    } catch (e) {
+      this.authSummary = '自检失败：' + (e as Error).message;
+    }
+    this.authProbing = false;
+  }
+
   @Builder ConnTab() {
     Scroll() {
       Column({ space: 14 }) {
@@ -3684,6 +3774,47 @@ struct Index {
 
           Text('打开星枢「接口」页 → 开启本地网关 → 点「复制令牌」，粘到下面。两个应用必须装在同一台设备，通信只走 127.0.0.1。')
             .fontSize(fsz(10)).fontColor(MUTED).width('100%').lineHeight(16)
+
+          // [SP-AUTH] 授权自检：一次问清「我现在被允许调什么」
+          // 放在连接页而不是新开一页，是因为用户遇到 403 时第一反应就是来这里。
+          Column({ space: 8 }) {
+            Row({ space: 8 }) {
+              Text('调用授权')
+                .fontSize(fsz(12)).fontWeight(FontWeight.Medium).fontColor(TEXT)
+                .layoutWeight(1)
+              Text(this.authProbing ? '查询中…' : '自检')
+                .fontSize(fsz(11)).fontColor(this.authProbing ? MUTED : ACCENT)
+                .padding({ left: 12, right: 12, top: 5, bottom: 5 })
+                .backgroundColor(CARD2).borderRadius(11)
+                .onClick(() => {
+                  this.probeAuth();
+                })
+            }
+            .width('100%')
+
+            Text(this.authSummary.length > 0 ? this.authSummary
+              : '点「自检」查看：星枢是否开着授权总开关、你目前被允许调用哪些能力。')
+              .fontSize(fsz(10)).fontColor(MUTED).width('100%').lineHeight(16)
+
+            if (this.authDenied.length > 0) {
+              Column({ space: 4 }) {
+                Text('以下能力尚未获准（到星枢「授权」页点允许后重试）：')
+                  .fontSize(fsz(10)).fontColor(WARN).width('100%')
+                Text(this.authDenied)
+                  .fontSize(fsz(10)).fontColor(MUTED).width('100%').lineHeight(16)
+              }
+              .alignItems(HorizontalAlign.Start)
+              .width('100%')
+              .padding(10)
+              .backgroundColor(CARD2)
+              .borderRadius(10)
+            }
+          }
+          .alignItems(HorizontalAlign.Start)
+          .width('100%')
+          .padding(12)
+          .backgroundColor(CARD2)
+          .borderRadius(14)
 
           Row({ space: 10 }) {
             Column({ space: 4 }) {

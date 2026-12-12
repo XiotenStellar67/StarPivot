@@ -7,6 +7,9 @@ import { ExecResult, HealthInfo, ProcessItem } from './Broker';
 import { Gateway } from './Gateway';
 // 令牌强度判据与共享库其它契约同源，避免 ApiServer 自己写一套
 import { isStrongToken, TOKEN_WEAK_MSG } from './BackgroundSpec';
+// [SP-AUTH] 调用授权：令牌回答「知道口令吗」，授权回答「你是谁、能干什么」
+import { AuthStore, AuditItem, Grant, JudgeResult, PendingReq, CapMeta, capOfPath, capMeta,
+  callerKey, callerLabel, allCaps, classifiedCount } from './AuthGrants';
 
 /**
  * 星zuku 本地 API 网关。
@@ -142,6 +145,10 @@ export class ApiServer {
 
   setContext(ctx: common.Context): void {
     this.ctx = ctx;
+    // [SP-AUTH] 授权表在拿到上下文后才可读（preferences 需要 Context）。
+    // 失败不抛：读不出按「全部需批准」处理，比「默认放行」安全。
+    AuthStore.get().init(ctx).catch(() => {
+    });
   }
 
   setShell(on: boolean): void {
@@ -186,7 +193,7 @@ export class ApiServer {
     try {
       return bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT).versionName;
     } catch (e) {
-      return '1.2.7.31';
+      return '1.2.7.33';
     }
   }
 
@@ -429,6 +436,9 @@ export class ApiServer {
     let path: string = '/';
     let contentLength: number = 0;
     let reqToken: string = '';
+    // [SP-AUTH] 调用方身份线索（弱身份，见 AuthGrants.callerKey 的说明）
+    let reqCaller: string = '';
+    let reqUa: string = '';
     let done: boolean = false;
     const dec: util.TextDecoder = util.TextDecoder.create('utf-8', { ignoreBOM: true });
     // 兜底关连接：半截请求（只发 header 不发 body）或空连的客户端不能一直占着 fd
@@ -524,6 +534,12 @@ export class ApiServer {
             contentLength = (isNaN(n) || n < 0) ? 0 : n;
           } else if (name === 'x-starpivot-token') {
             reqToken = value;
+          } else if (name === 'x-starpivot-caller') {
+            // [SP-AUTH] 调用方声明的名字。只用于让用户在授权弹窗里认出「是谁」，
+            // 不参与任何权限判定强度 —— 同机应用可以任意声明，界面上已如实标注为弱身份。
+            reqCaller = value;
+          } else if (name === 'user-agent') {
+            reqUa = value;
           }
         }
         const firstLine: string[] = lines[0].split(' ');
@@ -557,7 +573,10 @@ export class ApiServer {
           body = '';
         }
       }
-      this.dispatch(client, method, path, body, reqToken);
+      // [SP-AUTH] 对端端口：作为未声明调用方的区分后缀，避免两个匿名应用共用一份授权。
+      // TCPSocketConnection 上没有可靠的 getRemoteAddress，拿不到就给 0，
+      // callerKey 会退化成 "unknown"，界面明示「无法区分匿名调用方」。
+      this.dispatch(client, method, path, body, reqToken, reqCaller, reqUa);
     });
   }
 
@@ -610,8 +629,57 @@ export class ApiServer {
     return 18000;
   }
 
+  /**
+   * [SP-AUTH] 授权闸门。返回非空串 = 应当拒绝并回这个 body；返回空串 = 放行。
+   *
+   * 三条判据，任何一条不满足都不放行（fail-closed）：
+   *   1. 总开关关闭 → disabled；
+   *   2. 端点未分类 → 视为需要最高权限，不放行（防「新端点忘了分类就默认全开」）；
+   *   3. 无有效授权 / 该分组要求逐次确认 → 登记待确认并回 403 让调用方稍后重试。
+   */
+  private authGate(caller: string, ua: string, method: string, path: string, body: string): string {
+    const store: AuthStore = AuthStore.get();
+    if (!store.isEnabled()) {
+      return '{"ok":false,"code":403,"stage":"auth","error":"调用授权已关闭：请在星枢「接入」页的授权总开关里逐项放行",'
+        + '"endpoint":' + JSON.stringify(path) + '}';
+    }
+    const key: string = callerKey(caller, ua, 0);
+    const name: string = callerLabel(caller, ua, 0);
+    const cap: string = capOfPath(path);
+    const hint: string = this.bodyHint(body);
+    const r: JudgeResult = store.judge(key, cap, method, path, hint, name);
+    if (r.verdict === 'allow') {
+      return '';
+    }
+    // 未授权：登记一条待确认，让用户能看见「谁、想干什么」
+    const req: PendingReq = store.enqueue(key, name, r.cap, method, path, hint);
+    const each: boolean = r.reason === 'confirm-each';
+    const m: CapMeta | null = capMeta(r.cap);
+    const capLabel: string = m === null ? r.cap : m.label;
+    return '{"ok":false,"code":403,"stage":"auth","error":'
+      + JSON.stringify(each
+        ? ('该能力（' + capLabel + '）每次调用都需要你在星枢里手动确认，请在弹窗中点「允许本次」后重试')
+        : ('需要授权：请在星枢的授权弹窗里批准「' + capLabel + '」后重试'))
+      + ',"cap":' + JSON.stringify(r.cap)
+      + ',"capLabel":' + JSON.stringify(capLabel)
+      + ',"each":' + (each ? 'true' : 'false')
+      + ',"requestId":' + JSON.stringify(req.id)
+      + ',"caller":' + JSON.stringify(name)
+      + ',"endpoint":' + JSON.stringify(path)
+      + ',"retryAfterMs":1500}';
+  }
+
+  /** 请求体摘要：给授权弹窗看的「它想干什么」，截断 + 去换行，避免把整段脚本糊到界面上 */
+  private bodyHint(body: string): string {
+    if (body.length === 0) {
+      return '';
+    }
+    const one: string = body.replace(/\s+/g, ' ').trim();
+    return one.length > 180 ? (one.substring(0, 180) + '…') : one;
+  }
+
   private dispatch(client: socket.TCPSocketConnection, method: string, path: string,
-                   body: string, token: string): void {
+                   body: string, token: string, caller: string, ua: string): void {
     this.logger('请求 ' + method + ' ' + path);
     // [SP-FIX-FAST-PING] 纯本地端点永远绕过串行队列：capabilities 不碰 hdcd；ping 无论是否已连 hdcd 都瞬回，不被慢请求堵死
     if (path === '/v1/capabilities' && token === this.token) {
@@ -638,6 +706,25 @@ export class ApiServer {
       this.logger('队列已满 (' + this.pending + ')，快速拒绝: ' + method + ' ' + path);
       this.reply(client, 503, '{"ok":false,"code":503,"error":"gateway busy: pending queue full"}');
       return;
+    }
+    // [SP-AUTH] ── 调用授权闸门 ──────────────────────────────────────────────
+    //
+    // 位置很关键：放在令牌校验之后（路由里做）、进队列之前。
+    //   · 不放在 serve() 里：那里还没有解析出 path，判不了分组；
+    //   · 不放进 route()：那样未授权请求会占住串行队列等用户点头，
+    //     把整条通道堵死 60 秒（#2 的教训：一次卡住全员超时）；
+    //   · 不阻塞等待：这里只做「判 + 登记 + 立刻回 403」，用户批准后调用方重试，
+    //     重试命中已授权放行。弹窗是给人看的，HTTP 那边不等。
+    //
+    // routingTokenSelf 判定：token 不匹配的请求直接走原路径交给 route() 回 401，
+    // 不在这里泄漏「该端点需要什么分组」。
+    if (method !== 'OPTIONS' && token === this.token && path !== '/v1/capabilities' &&
+      path !== '/v1/ping') {
+      const authGate: string = this.authGate(caller, ua, method, path, body);
+      if (authGate.length > 0) {
+        this.reply(client, 403, authGate);
+        return;
+      }
     }
     this.pending++;
     const maxMs: number = this.reqTimeout(path);
@@ -798,6 +885,44 @@ export class ApiServer {
     }
     if (path === '/v1/capabilities') {
       return this.localCapabilities();
+    }
+    // [SP-AUTH] ── 授权管理端点 ────────────────────────────────────────────
+    //
+    // 这些端点自己也要过 authGate（分组 auth_admin，逐次确认），
+    // 所以「谁都能撤销别人的授权」不成立。唯一例外是 /v1/auth/self：
+    // 它只回自己的授权状态，属于 INFO 分组，让调用方能自查「我到底被允许了啥」。
+    if (path === '/v1/auth/self') {
+      return this.authSelfJson();
+    }
+    if (path === '/v1/auth/pending') {
+      return this.authPendingJson();
+    }
+    if (path === '/v1/auth/list') {
+      return this.authListJson();
+    }
+    if (path === '/v1/auth/audit') {
+      return this.authAuditJson();
+    }
+    if (path === '/v1/auth/approve') {
+      const id: string = req.id === undefined ? '' : req.id;
+      const ttlSec: number = req.delay === undefined ? 0 : req.delay;
+      const label: string = req.type === undefined ? '仅此一次' : req.type;
+      const r: string = await this.authApprove(id, ttlSec, label);
+      return r;
+    }
+    if (path === '/v1/auth/deny') {
+      const id: string = req.id === undefined ? '' : req.id;
+      return await this.authDeny(id);
+    }
+    if (path === '/v1/auth/revoke') {
+      const c: string = req.name === undefined ? '' : req.name;
+      const cp: string = req.key === undefined ? '' : req.key;
+      await AuthStore.get().revoke(c, cp);
+      return '{"ok":true,"revoked":' + JSON.stringify(c + '/' + cp) + '}';
+    }
+    if (path === '/v1/auth/revokeAll') {
+      await AuthStore.get().revokeAll();
+      return '{"ok":true,"revoked":"all"}';
     }
     if (path === '/v1/device') {
       const r: ExecResult = await Gateway.deviceInfo();
@@ -1097,6 +1222,81 @@ export class ApiServer {
       return this.execJson(r);
     }
     return '{"ok":false,"code":404,"error":"unknown endpoint"}';
+  }
+
+  // [SP-AUTH] ── 授权端点用到的几个序列化助手 ──────────────────────────────
+
+  /** 分组清单 + 本次会话的授权概况，调用方启动时拉一次就知道自己能干什么 */
+  private authSelfJson(): string {
+    const store: AuthStore = AuthStore.get();
+    const parts: string[] = [];
+    const caps: CapMeta[] = allCaps();
+    for (let i = 0; i < caps.length; i++) {
+      const m: CapMeta = caps[i];
+      parts.push('{"cap":' + JSON.stringify(m.id) + ',"label":' + JSON.stringify(m.label) +
+        ',"risk":' + String(m.risk) + ',"each":' + (m.confirmEach ? 'true' : 'false') + '}');
+    }
+    return '{"ok":true,"enabled":' + (store.isEnabled() ? 'true' : 'false') +
+      ',"classified":' + String(classifiedCount()) +
+      ',"caps":[' + parts.join(',') + ']}';
+  }
+
+  private authPendingJson(): string {
+    const list: PendingReq[] = AuthStore.get().listPending();
+    const parts: string[] = [];
+    for (let i = 0; i < list.length; i++) {
+      const p: PendingReq = list[i];
+      parts.push('{"id":' + JSON.stringify(p.id) + ',"caller":' + JSON.stringify(p.callerName) +
+        ',"cap":' + JSON.stringify(p.cap) + ',"method":' + JSON.stringify(p.method) +
+        ',"path":' + JSON.stringify(p.path) + ',"bodyHint":' + JSON.stringify(p.bodyHint) +
+        ',"createdAt":' + String(p.createdAt) + ',"expireAt":' + String(p.expireAt) + '}');
+    }
+    return '{"ok":true,"count":' + String(parts.length) + ',"pending":[' + parts.join(',') + ']}';
+  }
+
+  private authListJson(): string {
+    const list: Grant[] = AuthStore.get().listGrants();
+    const parts: string[] = [];
+    for (let i = 0; i < list.length; i++) {
+      const g: Grant = list[i];
+      parts.push('{"caller":' + JSON.stringify(g.callerName) + ',"key":' + JSON.stringify(g.caller) +
+        ',"cap":' + JSON.stringify(g.cap) + ',"expireAt":' + String(g.expireAt) +
+        ',"ttl":' + JSON.stringify(g.ttlLabel) + '}');
+    }
+    return '{"ok":true,"count":' + String(parts.length) + ',"grants":[' + parts.join(',') + ']}';
+  }
+
+  private authAuditJson(): string {
+    const list: AuditItem[] = AuthStore.get().listAudit();
+    const parts: string[] = [];
+    const from: number = list.length > 50 ? list.length - 50 : 0;
+    for (let i = from; i < list.length; i++) {
+      const a: AuditItem = list[i];
+      parts.push('{"at":' + String(a.at) + ',"caller":' + JSON.stringify(a.callerName) +
+        ',"cap":' + JSON.stringify(a.cap) + ',"path":' + JSON.stringify(a.path) +
+        ',"result":' + JSON.stringify(a.result) + ',"note":' + JSON.stringify(a.note) + '}');
+    }
+    return '{"ok":true,"count":' + String(parts.length) + ',"audit":[' + parts.join(',') + ']}';
+  }
+
+  private async authApprove(id: string, ttlSeconds: number, label: string): Promise<string> {
+    const store: AuthStore = AuthStore.get();
+    const req: PendingReq | null = store.pickPending(id, '', '');
+    if (req === null) {
+      return '{"ok":false,"code":404,"error":"没有这条待确认请求（可能已过期或已被处理）"}';
+    }
+    await store.approve(req, ttlSeconds, label);
+    return '{"ok":true,"approved":' + JSON.stringify(req.id) + ',"ttl":' + String(ttlSeconds) + '}';
+  }
+
+  private async authDeny(id: string): Promise<string> {
+    const store: AuthStore = AuthStore.get();
+    const req: PendingReq | null = store.pickPending(id, '', '');
+    if (req === null) {
+      return '{"ok":false,"code":404,"error":"没有这条待确认请求（可能已过期或已被处理）"}';
+    }
+    await store.deny(req, '用户拒绝');
+    return '{"ok":true,"denied":' + JSON.stringify(req.id) + '}';
   }
 
   /** netstat -an 的行式输出 → 结构化套接字列表 */

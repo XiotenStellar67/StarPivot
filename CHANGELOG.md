@@ -1,5 +1,44 @@
 > 面向使用者的完整对比（含行为变化与升级注意）见各版本的 `docs/更新说明-相对X.md`。
 
+## 1.2.7.33 — 2026-12-12
+
+- 基线：上游 v1.2.7.32（commit `b824f414`）
+- **新增：调用授权（AuthGrants / AuthGuard）**
+
+  令牌只证明「对方知道口令」，证明不了「对方是谁」——同机任何读到令牌的应用都能冒充星枢自己调全部接口。这一版补上身份维度。
+
+  - 能力分组 16 项（`info` / `screen_read` / `screen_write` / `device_read` / `net_read` / `log_read` / `proc_read` / `proc_kill` / `file_read` / `file_write` / `app_read` / `app_ctrl` / `app_install` / `shell` / `net_fetch` / `auth_admin`），授权粒度 = 调用方 × 分组
+  - 端点 → 分组是固定映射（`capOfPath`）。**未分类端点默认拒绝**（fail-closed），避免新增端点忘了分类就默认全开
+  - 危险分组（`shell` / `file_write` / `app_install` / `proc_kill` / `net_fetch` / `auth_admin`）即便已授权，**每次调用仍需用户手动批准**
+  - 授权有有效期（仅此一次 / 15 分钟 / 1 小时 / 8 小时 / 1 天 / 7 天），过期即失效
+  - 未授权请求立刻回 403 并登记待确认队列，**不阻塞串行队列**（不重蹈 #2 一次卡住全员超时的覆辙）；用户 60 秒不处理即作废，作废即拒绝
+  - 审计流水 200 条环形记录（allow / deny / expire / revoke / each-confirm）
+  - 端点：`/v1/auth/{self,pending,list,audit,approve,deny,revoke,revokeAll}`；`/v1/ping`、`/v1/capabilities`、`/v1/auth/self` 归 `info` 分组，探活不会触发弹窗
+  - 授权总开关关闭 = **全部拒绝**（不是全部放行）
+- **新增：免责声明（8 条，关于页常显不折叠）**
+
+  自担风险 / 能力边界与越权声明 / 数据与隐私 / 第三方调用与授权 / 不可用于违规用途 / 设备损坏风险 / 无保修与责任限制 / 第三方组件与商标。
+- **新增：星枢「授权」页（一级导航第 5 项）**
+
+  总开关、待确认弹窗（显示调用方、能力名、方法路径、请求体摘要、时长档位）、已生效授权列表（可单项撤销 / 全部撤销）、能力分组说明、审计流水。
+
+  同时如实标注身份识别的真实限度：本机回环下拿不到对端包名，判定依据是调用方自报的名字（`X-StarPivot-Caller` 或 `User-Agent`），同机应用冒用同名会继承授权。
+- **新增：XS工具箱授权自检**
+
+  「连接」页可一键自检：星枢总开关状态、当前已获得哪些基础能力。请求头自报 `X-StarPivot-Caller: XS工具箱`，403 时把星枢的中文提示原样透传并标注「本次操作未执行」。
+- **修复：侧载失败的 3 个根因（1.2.7.32 用户反馈 9568322）**
+
+  - `sign/profile.json` 的 `type: debug` → `release`（配套 `distribution-certificate`）
+  - `acls.allowed-acls: [""]` → `[]`、`permissions.restricted-permissions: [""]` → `[]`（空字符串会被当成「申请了名为空的受限权限」直接校验失败）
+  - worker 改为独立 HAP 分发，不再内嵌进主包 rawfile（内嵌会打乱 `.app` 容器里 `entry → entry_worker` 的顺序，触发 `checkBundleTypeConsistency` 报错）
+- **修复：worker 模块在本地 SDK 上编不出包**
+
+  `sdkMinorApiVersion` / `sdkPatchApiVersion`（@since 26.0.0）与 `backgroundTaskManager.ProgressInfo` / `DataTransferProgress` / `updateDataTransferProgress`（@since 26.0.1）在 API 18 SDK 里没有声明，而 ArkTS 同时禁止 namespace 取下标、结构转换与 `JSON.stringify`。判据改为编译期常量：本构建恒不支持进度上报，长时任务只依赖系统默认策略——与原代码在低版本系统上的分支行为一致。若要恢复高版本路径，需用 API 26.0.1+ SDK 重新编译该模块。
+- **修复：`Index.ets` 隐式 `any`**
+
+  `const di = await Gateway.deviceInfo()` 补上 `ExecResult` 类型标注（基线遗留，ArkTS `arkts-no-any-unknown` 拦截）。
+- **依赖**：XS工具箱的 `@ohos/hamock` 从 `1.0.1-rc2`（仓库已不存在）改为 `1.0.0`。
+
 ## 1.2.7.26 — 2026-12-06
 
 - 基线：上游 v1.2.7.26（commit `c9ed049`，2026-12-06 15:41）

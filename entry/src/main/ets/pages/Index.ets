@@ -17,6 +17,8 @@ import { BackgroundStatus, isOnline, Liveness, StatusLoad } from 'starpivot_comm
 import { BgEvent, byLabel, HistoryLoad, kindLabel, SHOW_HISTORY } from '../common/BackgroundHistory';
 import { InstallProgress, WorkerManifest } from '../common/WorkerInstaller';
 import { display, window } from '@kit.ArkUI';
+// [SP-AUTH] 调用授权：分组元信息、授权表、待确认队列
+import { AuthStore, CapMeta, Grant, PendingReq, AuditItem, TTL_OPTIONS, TtlOption, allCaps } from 'starpivot_common';
 
 interface FileItem {
   name: string;
@@ -133,8 +135,51 @@ const ACC_PRESETS: AccPreset[] = [
   { name: '橙红', color: '#FF8A4C' }
 ];
 
-/** 一级导航：0 中枢（概览+后台+接口） / 1 终端 / 2 接入AI / 3 关于 */
-const NAV_LABELS: string[] = ['中枢', '终端', '接入AI', '关于'];
+/** 一级导航：0 中枢（概览+后台+接口） / 1 终端 / 2 接入AI / 3 关于 / 4 授权 */
+const NAV_LABELS: string[] = ['中枢', '终端', '接入AI', '关于', '授权'];
+/** 免责声明条目：文案是产品的一部分，改动需同步 README 与官网 */
+class DisclaimerItem {
+  title: string = '';
+  body: string = '';
+}
+
+function dItem(t: string, b: string): DisclaimerItem {
+  const d: DisclaimerItem = new DisclaimerItem();
+  d.title = t;
+  d.body = b;
+  return d;
+}
+
+const DISCLAIMER_ITEMS: DisclaimerItem[] = [
+  dItem('1. 自担风险',
+    '本应用以「现状」提供，不对任何明示或暗示的担保负责，包括但不限于适销性、特定用途适用性与不侵权。'
+    + '你使用本应用所做的一切操作及其后果，由你本人承担。'),
+  dItem('2. 能力边界与越权声明',
+    '本应用不获取 root，不绕过系统权限模型，执行身份固定为 uid 2000(shell)，与开发者调试通道同权。'
+    + '它不能读取其它应用的私有数据，也不能修改系统分区。任何声称「本应用可 root」的说法都是误传。'),
+  dItem('3. 数据与隐私',
+    '本应用不上传、不收集、不分析任何设备数据；所有操作在本机完成，网络仅用于本机回环通信。'
+    + '授权记录、令牌、PIN 只保存在本机应用沙箱内。卸载即随沙箱一并清除。'),
+  dItem('4. 第三方调用与授权',
+    '同机其它应用调用本应用接口时，须经你逐项手动批准。授权以「应用标识 × 能力分组」为粒度，'
+    + '可随时撤销、可设有效期。本机无法取得对端包名，调用方身份是自报的，'
+    + '因此同一台设备上的恶意应用可能冒用名称复用授权 —— 请只授权你信任的应用。'),
+  dItem('5. 不可用于违规用途',
+    '禁止用于侵犯他人隐私、未经许可控制他人设备、绕过他人设备的安全设置、'
+    + '规避应用商店审核或其他违反当地法律法规的行为。'),
+  dItem('6. 设备损坏风险',
+    '写入或删除系统路径、强停关键进程、安装来路不明的应用，可能导致设备异常、'
+    + '数据丢失或需要恢复出厂设置。请勿在主力工作设备上执行未经确认的批量操作。'),
+  dItem('7. 无保修与责任限制',
+    '在法律允许的最大范围内，作者与贡献者不对因使用或无法使用本应用造成的任何直接、间接、'
+    + '偶然、特殊或后果性损害承担责任，包括但不限于数据丢失、设备损坏、业务中断与利润损失。'),
+  dItem('8. 第三方组件与商标',
+    '本应用仅使用 HarmonyOS 系统 Kit，无第三方运行时依赖。文中提及的产品名、商标、'
+    + '界面图标归各自权利人所有，仅作说明用途，不代表任何形式的关联、赞助或背书。')
+];
+
+/** 一级导航页数（越界一律回 0） */
+const NAV_COUNT: number = 5;
 
 function buildThemePalette(bgIdx: number, accIdx: number, fsScale: number): ThemePalette {
   const bp: BgPreset = BG_PRESETS[bgIdx >= 0 && bgIdx < BG_PRESETS.length ? bgIdx : 0];
@@ -380,6 +425,25 @@ struct Index {
   private aiListScroller: Scroller = new Scroller();
   private aiDetailScroller: Scroller = new Scroller();
   private aboutScroller: Scroller = new Scroller();
+  private authScroller: Scroller = new Scroller();
+
+  // ---------- [SP-AUTH] 调用授权（谁在调、允许干什么、每次都点头）----------
+  /** 授权总开关（关闭 = 全部拒绝，不是全部放行） */
+  @State authOn: boolean = true;
+  /** 待确认队列：调用方已发起、等用户拍板 */
+  @State authPending: PendingReq[] = [];
+  /** 已生效的长期授权 */
+  @State authGrants: Grant[] = [];
+  /** 最近审计流水 */
+  @State authAudit: AuditItem[] = [];
+  /** 当前弹窗展示的待确认请求（null = 无弹窗） */
+  @State authAsk: PendingReq | null = null;
+  /** 用户选中的时长档位下标（对应 TTL_OPTIONS） */
+  @State authTtlIdx: number = 1;
+  @State authMsg: string = '';
+  @State authShowAudit: boolean = false;
+  @State authCaps: CapMeta[] = [];
+  private authTimer: number = -1;
 
   @State pinText: string = '';
   /** 本机 preferences 是否已存解锁 PIN（/v1/screen/unlock 只认这里） */
@@ -461,6 +525,7 @@ struct Index {
   aboutToDisappear(): void {
     this.disposed = true;
     KeepAlive.setListener(null);
+    this.stopAuthPoll();
     this.stopBgPoll();
     this.stopStrongWatch();
     if (this.chromeWin !== null) {
@@ -1087,7 +1152,7 @@ private async doBgInstall(): Promise<void> {
         bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
       this.appVer = info.versionName + ' (' + info.versionCode + ')';
     } catch (e) {
-      this.appVer = '1.2.7.31 (10020101)';
+      this.appVer = '1.2.7.33 (10020103)';
     }
   }
 
@@ -1804,7 +1869,7 @@ private async doBgInstall(): Promise<void> {
 
   /** 一级导航当前位置：0 中枢（概览+后台+接口） / 1 终端 / 2 接入AI / 3 关于 */
   private navIndex(): number {
-    return this.curTab >= 0 && this.curTab <= 3 ? this.curTab : 0;
+    return this.curTab >= 0 && this.curTab < NAV_COUNT ? this.curTab : 0;
   }
 
   private navTitle(): string {
@@ -1836,7 +1901,7 @@ private async doBgInstall(): Promise<void> {
 
   /** 侧栏、底栏共用同一个入口 */
   private goto(n: number): void {
-    if (n >= 0 && n <= 3) {
+    if (n >= 0 && n < NAV_COUNT) {
       this.switchTab(n);
     }
   }
@@ -1845,10 +1910,16 @@ private async doBgInstall(): Promise<void> {
    * 切页：先换内容再补一个很短的淡入。
    */
   private switchTab(i: number): void {
-    if (i < 0 || i > 3 || i === this.curTab) {
+    if (i < 0 || i >= NAV_COUNT || i === this.curTab) {
       return;
     }
     this.curTab = i;
+    // [SP-AUTH] 授权页才轮询待确认队列；离开就停，别让计时器在后台空跑
+    if (i === 4) {
+      this.startAuthPoll();
+    } else {
+      this.stopAuthPoll();
+    }
     // 切页时顶栏回到透明态，否则新页面还没滚动就顶着胶囊
     this.resetNavScroll();
     if (i !== 2) {
@@ -1862,6 +1933,226 @@ private async doBgInstall(): Promise<void> {
     this.getUIContext().animateTo({ duration: 130, curve: Curve.EaseOut }, () => {
       this.pageAlpha = 1;
     });
+  }
+
+  // ══════════════ [SP-AUTH] 调用授权 ══════════════
+  //
+  // 设计原则（与 ApiServer.authGate 一一对应）：
+  //   · 授权是「应用 × 能力分组」的组合，不是「整机放行」；
+  //   · 危险分组（shell / 文件写 / 装卸应用 / 强停进程 / 主动联网）即便授权过，
+  //     每次调用仍弹窗要人点一次 —— 这是「手动批准」的实质；
+  //   · 拒绝也记账，用户能在审计里看见「谁被我拒过」，避免无感放行。
+
+  /** 授权页进入时启动轮询；离开时停 */
+  private startAuthPoll(): void {
+    if (this.authTimer >= 0) {
+      return;
+    }
+    this.refreshAuth();
+    this.authTimer = setInterval(() => {
+      if (this.disposed) {
+        return;
+      }
+      this.refreshAuth();
+    }, 2000);
+  }
+
+  private stopAuthPoll(): void {
+    if (this.authTimer >= 0) {
+      clearInterval(this.authTimer);
+      this.authTimer = -1;
+    }
+  }
+
+  /** 读一次授权状态（直接读内存里的单例，不走 HTTP：本进程就是授权表的主人） */
+  private refreshAuth(): void {
+    try {
+      const store: AuthStore = AuthStore.get();
+      this.authOn = store.isEnabled();
+      this.authPending = store.listPending();
+      this.authGrants = store.listGrants();
+      this.authAudit = store.listAudit();
+      this.authCaps = allCaps();
+      // 有待确认就自动弹出最近一条（用户拒绝后不再重复弹，靠 authMsg 抑制）
+      if (this.authAsk === null && this.authPending.length > 0) {
+        this.authAsk = this.authPending[0];
+        this.authTtlIdx = 1;
+        this.authMsg = '';
+      }
+      if (this.authAsk !== null) {
+        // 当前展示的那条可能已过期或被处理，同步刷新内容
+        let alive: boolean = false;
+        for (let i = 0; i < this.authPending.length; i++) {
+          if (this.authPending[i].id === this.authAsk.id) {
+            alive = true;
+            break;
+          }
+        }
+        if (!alive) {
+          this.authAsk = null;
+          this.authMsg = '该请求已失效（超时或已被处理）';
+        }
+      }
+    } catch (e) {
+    }
+  }
+
+  private capLabelOf(id: string): string {
+    for (let i = 0; i < this.authCaps.length; i++) {
+      if (this.authCaps[i].id === id) {
+        return this.authCaps[i].label;
+      }
+    }
+    return id;
+  }
+
+  private capRiskOf(id: string): number {
+    for (let i = 0; i < this.authCaps.length; i++) {
+      if (this.authCaps[i].id === id) {
+        return this.authCaps[i].risk;
+      }
+    }
+    return 2;
+  }
+
+  /** 风险色：0 低调、1 提醒、2 警示 */
+  private riskColor(risk: number): string {
+    if (risk >= 2) {
+      return '#FF7A6B';
+    }
+    if (risk === 1) {
+      return '#FFC46B';
+    }
+    return this.th.muted;
+  }
+
+  private ttlLabelNow(): string {
+    const opts: TtlOption[] = TTL_OPTIONS;
+    if (this.authTtlIdx < 0 || this.authTtlIdx >= opts.length) {
+      return '仅此一次';
+    }
+    return opts[this.authTtlIdx].label;
+  }
+
+  private ttlSecondsNow(): number {
+    const opts: TtlOption[] = TTL_OPTIONS;
+    if (this.authTtlIdx < 0 || this.authTtlIdx >= opts.length) {
+      return 0;
+    }
+    return opts[this.authTtlIdx].seconds;
+  }
+
+  /** 批准当前请求 */
+  private async approveAuth(): Promise<void> {
+    const req: PendingReq | null = this.authAsk;
+    if (req === null) {
+      return;
+    }
+    try {
+      await AuthStore.get().approve(req, this.ttlSecondsNow(), this.ttlLabelNow());
+      this.authMsg = '已允许：' + req.callerName + ' · ' + this.capLabelOf(req.cap);
+      this.log(this.authMsg);
+    } catch (e) {
+      this.authMsg = '批准失败：' + (e as Error).message;
+    }
+    this.authAsk = null;
+    this.refreshAuth();
+  }
+
+  /** 拒绝当前请求 */
+  private async denyAuth(): Promise<void> {
+    const req: PendingReq | null = this.authAsk;
+    if (req === null) {
+      return;
+    }
+    try {
+      await AuthStore.get().deny(req, '用户在授权页拒绝');
+      this.authMsg = '已拒绝：' + req.callerName + ' · ' + this.capLabelOf(req.cap);
+      this.log(this.authMsg);
+    } catch (e) {
+      this.authMsg = '拒绝失败：' + (e as Error).message;
+    }
+    this.authAsk = null;
+    this.refreshAuth();
+  }
+
+  /** 总开关 */
+  private async toggleAuthAll(on: boolean): Promise<void> {
+    try {
+      await AuthStore.get().setEnabled(on);
+      this.authOn = on;
+      this.authMsg = on ? '已开启调用授权：未获批准的应用一律调不动' : '已关闭调用授权：所有外部调用都会被拒绝';
+      // 关闭时清空，避免界面残留旧卡片
+      this.authAsk = null;
+      this.refreshAuth();
+    } catch (e) {
+      this.authMsg = '切换失败：' + (e as Error).message;
+    }
+  }
+
+  private async revokeOne(g: Grant): Promise<void> {
+    try {
+      await AuthStore.get().revoke(g.caller, g.cap);
+      this.authMsg = '已撤销：' + g.callerName + ' · ' + this.capLabelOf(g.cap);
+      this.refreshAuth();
+    } catch (e) {
+      this.authMsg = '撤销失败：' + (e as Error).message;
+    }
+  }
+
+  private async revokeEverything(): Promise<void> {
+    try {
+      await AuthStore.get().revokeAll();
+      this.authMsg = '已撤销全部授权';
+      this.refreshAuth();
+    } catch (e) {
+      this.authMsg = '撤销失败：' + (e as Error).message;
+    }
+  }
+
+  private fmtTime(ms: number): string {
+    if (ms <= 0) {
+      return '—';
+    }
+    const d: Date = new Date(ms);
+    const p2 = (n: number): string => n < 10 ? ('0' + String(n)) : String(n);
+    return p2(d.getMonth() + 1) + '-' + p2(d.getDate()) + ' ' + p2(d.getHours()) + ':' + p2(d.getMinutes());
+  }
+
+  /** 剩余有效时长 */
+  private fmtLeft(expireAt: number): string {
+    const left: number = expireAt - Date.now();
+    if (left <= 0) {
+      return '已过期';
+    }
+    const min: number = Math.floor(left / 60000);
+    if (min < 60) {
+      return String(min) + ' 分钟后过期';
+    }
+    const hr: number = Math.floor(min / 60);
+    if (hr < 24) {
+      return String(hr) + ' 小时后过期';
+    }
+    return String(Math.floor(hr / 24)) + ' 天后过期';
+  }
+
+  private auditResultLabel(r: string): string {
+    if (r === 'allow') {
+      return '允许';
+    }
+    if (r === 'deny') {
+      return '拒绝';
+    }
+    if (r === 'expire') {
+      return '超时';
+    }
+    if (r === 'revoke') {
+      return '撤销';
+    }
+    if (r === 'each-confirm') {
+      return '逐次确认';
+    }
+    return r;
   }
 
   /** shell 参数安全引用（与 Gateway 内同名逻辑一致，避免路径里带引号/美元符把命令拼歪） */
@@ -3300,6 +3591,7 @@ private async doBgInstall(): Promise<void> {
         this.RailItem(0, '中枢')
         this.RailItem(1, '终端')
         this.RailItem(2, '接入AI')
+        this.RailItem(4, '授权')
         this.RailItem(3, '关于')
       }
       .width('100%')
@@ -3324,6 +3616,8 @@ private async doBgInstall(): Promise<void> {
         this.FuncBody()
       } else if (this.curTab === 2) {
         this.AiGuideTab()
+      } else if (this.curTab === 4) {
+        this.AuthTab()
       } else {
         this.AboutTab()
       }
@@ -3528,7 +3822,7 @@ private async doBgInstall(): Promise<void> {
                 }
                 this.devOpen = !this.devOpen;
                 if (this.devOpen && this.devInfo.length === 0) {
-                  const di = await Gateway.deviceInfo();
+                  const di: ExecResult = await Gateway.deviceInfo();
                   this.devInfo = di.out.trim();
                 }
               })
@@ -4624,6 +4918,318 @@ private async doBgInstall(): Promise<void> {
     .width('100%')
   }
 
+  // ══════════════ [SP-AUTH] 授权页 ══════════════
+
+  /** 页头卡片：总开关 + 一句话说清「这一页是干什么的」 */
+  @Builder AuthHeadCard() {
+    Column({ space: 10 }) {
+      Row({ space: 10 }) {
+        Text('调用授权')
+          .fontSize(this.sz(17)).fontWeight(FontWeight.Bold).fontColor(this.th.text)
+          .layoutWeight(1)
+        Toggle({ type: ToggleType.Switch, isOn: this.authOn })
+          .selectedColor(this.th.accent)
+          .onChange((on: boolean) => {
+            this.toggleAuthAll(on);
+          })
+      }
+      .width('100%')
+
+      Text('令牌只能证明「对方知道口令」，证明不了「对方是谁」。这里按能力分组授权：'
+        + '每个应用要单独申请它需要的那几项，你点了同意才放行；'
+        + '危险能力（命令行、写文件、装卸应用、强停进程）即便授权过，每次调用仍要你点一次。')
+        .fontSize(this.sz(11.5)).fontColor(this.th.muted).lineHeight(this.sz(18))
+
+      Row({ space: 8 }) {
+        Row().width(7).height(7).borderRadius(4)
+          .backgroundColor(this.authOn ? this.th.okc : '#FF7A6B')
+        Text(this.authOn ? '授权已开启 · 未获批准的应用一律调不动' : '授权已关闭 · 所有外部调用都会被拒绝')
+          .fontSize(this.sz(11))
+          .fontColor(this.authOn ? this.th.text : '#FF7A6B')
+          .layoutWeight(1)
+      }
+      .width('100%')
+
+      Text('身份识别的真实限度：本机回环下拿不到对端包名，判定依据是调用方自报的名字（请求头 '
+        + 'X-StarPivot-Caller 或 User-Agent）。同一台机器上的另一个应用若冒用同名，'
+        + '会继承它的授权 —— 这是 API 12 上讲不清的，不是本页能补上的。')
+        .fontSize(this.sz(10.5)).fontColor(this.th.muted).lineHeight(this.sz(16))
+        .padding(10).backgroundColor(this.th.glassCard2).borderRadius(12)
+    }
+    .width('100%')
+    .padding(16)
+    .backgroundColor(this.th.glassCard)
+    .borderRadius(20)
+    .border({ width: 1, color: this.th.glassEdge })
+  }
+
+  /** 待确认卡片：调用方想干什么 + 时长档位 + 允许/拒绝 */
+  @Builder AuthAskCard() {
+    Column({ space: 10 }) {
+      Row({ space: 8 }) {
+        Text('请求使用')
+          .fontSize(this.sz(11)).fontColor(this.th.muted)
+        Text(this.authAsk === null ? '—' : this.capLabelOf(this.authAsk.cap))
+          .fontSize(this.sz(14)).fontWeight(FontWeight.Bold)
+          .fontColor(this.riskColor(this.authAsk === null ? 2 : this.capRiskOf(this.authAsk.cap)))
+        Text(this.authAsk !== null && this.authAsk.cap === 'shell' ? '每次都要批准' : '')
+          .fontSize(this.sz(10)).fontColor('#FF7A6B')
+          .padding({ left: 8, right: 8, top: 2, bottom: 2 })
+          .backgroundColor('#33FF7A6B').borderRadius(8)
+      }
+      .width('100%')
+
+      Text(this.authAsk === null ? '' : this.authAsk.callerName)
+        .fontSize(this.sz(12)).fontColor(this.th.text).maxLines(2)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .width('100%')
+
+      if (this.authAsk !== null && this.authAsk.bodyHint.length > 0) {
+        Text(this.authAsk.method + ' ' + this.authAsk.path + '\n' + this.authAsk.bodyHint)
+          .fontSize(this.sz(10.5)).fontFamily('monospace').fontColor(this.th.muted)
+          .padding(9).backgroundColor(this.th.glassCard2).borderRadius(10)
+          .width('100%').maxLines(4).textOverflow({ overflow: TextOverflow.Ellipsis })
+      } else if (this.authAsk !== null) {
+        Text(this.authAsk.method + ' ' + this.authAsk.path)
+          .fontSize(this.sz(10.5)).fontFamily('monospace').fontColor(this.th.muted)
+          .width('100%')
+      }
+
+      Text('授权时长')
+        .fontSize(this.sz(10.5)).fontColor(this.th.muted)
+        .width('100%')
+
+      Flex({ wrap: FlexWrap.Wrap }) {
+        ForEach(TTL_OPTIONS, (opt: TtlOption, idx: number) => {
+          Text(opt.label)
+            .fontSize(this.sz(11))
+            .fontColor(this.authTtlIdx === idx ? this.th.onAccent : this.th.text)
+            .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+            .margin({ right: 8, bottom: 8 })
+            .backgroundColor(this.authTtlIdx === idx ? this.th.accent : this.th.glassCard2)
+            .borderRadius(14)
+            .border({ width: 1, color: this.th.glassEdge })
+            .onClick(() => {
+              this.authTtlIdx = idx;
+            })
+        })
+      }
+      .width('100%')
+
+      Row({ space: 10 }) {
+        Button('拒绝')
+          .height(40).layoutWeight(1)
+          .fontSize(this.sz(13)).fontColor(this.th.text)
+          .backgroundColor(this.th.glassCard2)
+          .border({ width: 1, color: this.th.glassEdge })
+          .borderRadius(14)
+          .onClick(() => {
+            this.denyAuth();
+          })
+        Button('允许')
+          .height(40).layoutWeight(1)
+          .fontSize(this.sz(13)).fontWeight(FontWeight.Bold)
+          .fontColor(this.th.onAccent)
+          .backgroundColor(this.th.accent)
+          .borderRadius(14)
+          .onClick(() => {
+            this.approveAuth();
+          })
+      }
+      .width('100%')
+
+      Text('不点也行：这条请求 60 秒后自动作废，作废即拒绝，调用方只能重试。')
+        .fontSize(this.sz(10)).fontColor(this.th.muted)
+        .width('100%')
+    }
+    .width('100%')
+    .padding(16)
+    .backgroundColor(this.th.glassCard)
+    .borderRadius(20)
+    .border({ width: 1, color: this.riskColor(this.authAsk === null ? 0 : this.capRiskOf(this.authAsk.cap)) })
+    .shadow({ radius: 16, color: '#40000000', offsetX: 0, offsetY: 6 })
+  }
+
+  /** 已授权列表的一行 */
+  @Builder GrantRow(g: Grant) {
+    Row({ space: 10 }) {
+      Column({ space: 3 }) {
+        Row({ space: 6 }) {
+          Text(g.callerName)
+            .fontSize(this.sz(12)).fontColor(this.th.text)
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+          Text(this.capLabelOf(g.cap))
+            .fontSize(this.sz(10))
+            .fontColor(this.riskColor(this.capRiskOf(g.cap)))
+            .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+            .backgroundColor(this.th.glassCard2).borderRadius(8)
+        }
+        .width('100%')
+        Text(g.ttlLabel + ' · ' + this.fmtLeft(g.expireAt))
+          .fontSize(this.sz(10)).fontColor(this.th.muted)
+      }
+      .alignItems(HorizontalAlign.Start)
+      .layoutWeight(1)
+
+      Text('撤销')
+        .fontSize(this.sz(11)).fontColor('#FF8F80')
+        .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+        .backgroundColor(this.th.glassCard2).borderRadius(12)
+        .onClick(() => {
+          this.revokeOne(g);
+        })
+    }
+    .width('100%')
+    .padding({ top: 9, bottom: 9 })
+  }
+
+  /** 主页面 */
+  @Builder AuthTab() {
+    Scroll(this.authScroller) {
+      Column({ space: 14 }) {
+        this.AuthHeadCard()
+
+        if (this.authAsk !== null) {
+          this.AuthAskCard()
+        } else if (this.authPending.length > 0) {
+          Text('有 ' + String(this.authPending.length) + ' 条待确认请求')
+            .fontSize(this.sz(11)).fontColor(this.th.accent).width('100%')
+        }
+
+        if (this.authMsg.length > 0) {
+          Text(this.authMsg)
+            .fontSize(this.sz(11)).fontColor(this.th.muted)
+            .padding(11).width('100%')
+            .backgroundColor(this.th.glassCard2).borderRadius(12)
+        }
+
+        // 已生效授权
+        Column({ space: 6 }) {
+          Row({ space: 8 }) {
+            Text('已生效授权')
+              .fontSize(this.sz(13)).fontWeight(FontWeight.Bold).fontColor(this.th.text)
+              .layoutWeight(1)
+            if (this.authGrants.length > 0) {
+              Text('全部撤销')
+                .fontSize(this.sz(11)).fontColor('#FF8F80')
+                .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+                .backgroundColor(this.th.glassCard2).borderRadius(12)
+                .onClick(() => {
+                  this.revokeEverything();
+                })
+            }
+          }
+          .width('100%')
+
+          if (this.authGrants.length === 0) {
+            Text('还没有任何应用获得授权。等应用来调接口时，这里会出现待确认请求。')
+              .fontSize(this.sz(11)).fontColor(this.th.muted)
+              .padding({ top: 4, bottom: 4 }).width('100%')
+          } else {
+            ForEach(this.authGrants, (g: Grant) => {
+              this.GrantRow(g)
+              Divider().color(this.th.glassEdge).strokeWidth(1).opacity(0.6)
+            }, (g: Grant) => g.caller + '|' + g.cap)
+          }
+        }
+        .width('100%')
+        .padding(16)
+        .backgroundColor(this.th.glassCard)
+        .borderRadius(20)
+        .border({ width: 1, color: this.th.glassEdge })
+
+        // 能力分组说明
+        Column({ space: 4 }) {
+          Text('能力分组（授权的最小单位）')
+            .fontSize(this.sz(13)).fontWeight(FontWeight.Bold).fontColor(this.th.text)
+            .width('100%')
+          ForEach(this.authCaps, (m: CapMeta) => {
+            Row({ space: 8 }) {
+              Column({ space: 2 }) {
+                Row({ space: 6 }) {
+                  Text(m.label)
+                    .fontSize(this.sz(11.5)).fontColor(this.th.text)
+                  if (m.confirmEach) {
+                    Text('每次确认')
+                      .fontSize(this.sz(9)).fontColor('#FF7A6B')
+                      .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                      .backgroundColor('#33FF7A6B').borderRadius(6)
+                  }
+                }
+                Text(m.desc).fontSize(this.sz(10)).fontColor(this.th.muted)
+              }
+              .alignItems(HorizontalAlign.Start)
+              .layoutWeight(1)
+              Row().width(6).height(6).borderRadius(3)
+                .backgroundColor(this.riskColor(m.risk))
+            }
+            .width('100%')
+            .padding({ top: 6, bottom: 6 })
+          }, (m: CapMeta) => m.id)
+        }
+        .width('100%')
+        .padding(16)
+        .backgroundColor(this.th.glassCard)
+        .borderRadius(20)
+        .border({ width: 1, color: this.th.glassEdge })
+
+        // 审计流水
+        Column({ space: 6 }) {
+          Row({ space: 8 }) {
+            Text('审计流水（最近 200 条）')
+              .fontSize(this.sz(13)).fontWeight(FontWeight.Bold).fontColor(this.th.text)
+              .layoutWeight(1)
+            Text(this.authShowAudit ? '收起' : '展开')
+              .fontSize(this.sz(11)).fontColor(this.th.accent)
+              .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+              .backgroundColor(this.th.glassCard2).borderRadius(12)
+              .onClick(() => {
+                this.authShowAudit = !this.authShowAudit;
+              })
+          }
+          .width('100%')
+
+          if (this.authShowAudit) {
+            if (this.authAudit.length === 0) {
+              Text('暂无记录').fontSize(this.sz(11)).fontColor(this.th.muted).width('100%')
+            } else {
+              ForEach(this.authAudit.slice().reverse(), (a: AuditItem) => {
+                Row({ space: 8 }) {
+                  Text(this.fmtTime(a.at))
+                    .fontSize(this.sz(9.5)).fontFamily('monospace').fontColor(this.th.muted)
+                  Text(this.auditResultLabel(a.result))
+                    .fontSize(this.sz(9.5))
+                    .fontColor(a.result === 'allow' ? this.th.okc
+                      : (a.result === 'deny' ? '#FF8F80' : this.th.muted))
+                  Text(a.callerName + ' · ' + this.capLabelOf(a.cap))
+                    .fontSize(this.sz(9.5)).fontColor(this.th.muted)
+                    .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .layoutWeight(1)
+                }
+                .width('100%')
+                .padding({ top: 4, bottom: 4 })
+              }, (a: AuditItem) => String(a.at) + a.callerName + a.path + a.result)
+            }
+          }
+        }
+        .width('100%')
+        .padding(16)
+        .backgroundColor(this.th.glassCard)
+        .borderRadius(20)
+        .border({ width: 1, color: this.th.glassEdge })
+
+        Blank().height(24)
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, top: 8, bottom: 24 })
+    }
+    .width('100%')
+    .height('100%')
+    .scrollBar(BarState.Off)
+    .edgeEffect(EdgeEffect.Spring)
+  }
+
   @Builder AboutTab() {
     Scroll(this.aboutScroller) {
       Column({ space: 14 }) {
@@ -4638,7 +5244,7 @@ private async doBgInstall(): Promise<void> {
               Text('StarPivot').fontSize(this.sz(12)).fontColor(this.th.muted)
             }
             .alignItems(VerticalAlign.Bottom)
-            Text('v' + (this.appVer.length > 0 ? this.appVer : '1.2.7.31') + ' · com.starpivot.xs')
+            Text('v' + (this.appVer.length > 0 ? this.appVer : '1.2.7.33') + ' · com.starpivot.xs')
               .fontSize(this.sz(11)).fontColor(this.th.muted)
           }
           .alignItems(HorizontalAlign.Start)
@@ -4688,6 +5294,50 @@ private async doBgInstall(): Promise<void> {
         .alignItems(HorizontalAlign.Start)
         .width('100%')
         .padding({ left: 6, right: 6 })
+
+        // [SP-DISCLAIMER] 免责声明：常显，不折叠。
+        // 折叠等于把「你可能承担什么」藏起来，而这套工具的破坏力（写文件、装应用、
+        // 强停进程、任意 shell）恰恰最需要用户事先知道。
+        Column({ space: 8 }) {
+          Row({ space: 8 }) {
+            Text('免责声明')
+              .fontSize(this.sz(13)).fontWeight(FontWeight.Bold).fontColor('#FF8F80')
+              .layoutWeight(1)
+            Text('必读')
+              .fontSize(this.sz(9)).fontColor('#FF8F80')
+              .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+              .backgroundColor('#2AFF8F80').borderRadius(6)
+          }
+          .width('100%')
+
+          ForEach(DISCLAIMER_ITEMS, (it: DisclaimerItem) => {
+            Column({ space: 3 }) {
+              Text(it.title)
+                .fontSize(this.sz(11.5)).fontWeight(FontWeight.Medium).fontColor(this.th.text)
+                .width('100%')
+              Text(it.body)
+                .fontSize(this.sz(10.5)).fontColor(this.th.muted).lineHeight(this.sz(17))
+                .width('100%')
+            }
+            .alignItems(HorizontalAlign.Start)
+            .width('100%')
+          }, (it: DisclaimerItem) => it.title)
+
+          Divider().color(this.th.glassEdge).strokeWidth(1).opacity(0.5)
+
+          Text('继续使用本应用，即表示你已阅读并接受以上全部条款。若不同意，请立即卸载并删除本应用及其产生的所有数据。')
+            .fontSize(this.sz(10.5)).fontColor(this.th.text).lineHeight(this.sz(17))
+            .width('100%')
+            .padding(11)
+            .backgroundColor('#1AFF8F80')
+            .borderRadius(12)
+        }
+        .alignItems(HorizontalAlign.Start)
+        .width('100%')
+        .padding(16)
+        .backgroundColor(this.th.glassCard)
+        .borderRadius(20)
+        .border({ width: 1, color: '#4DFF8F80' })
       }
       .padding({ left: 16, right: 16, top: 16, bottom: this.wide ? 24 : (84 + this.insBot) })
     }
@@ -4902,6 +5552,7 @@ private async doBgInstall(): Promise<void> {
         this.TabItem(1, '终端')
         this.TabItem(2, '接入AI')
         this.TabItem(3, '关于')
+        this.TabItem(4, '授权')
       }
       .width('100%')
       .height(50)
