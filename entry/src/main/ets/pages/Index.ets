@@ -2101,8 +2101,9 @@ private async doBgInstall(): Promise<void> {
       return;
     }
     try {
-      await AuthStore.get().approve(req, this.ttlSecondsNow(), this.ttlLabelNow());
-      this.authMsg = '已允许：' + req.callerName + ' · ' + this.capLabelOf(req.cap);
+      // [SP-APP-GRANT] 一次批准这个应用的全部能力，不再逐个能力问
+      await AuthStore.get().approveApp(req, this.ttlSecondsNow(), this.ttlLabelNow());
+      this.authMsg = '已允许：' + req.callerName + ' · 全部能力（' + this.ttlLabelNow() + '）';
       this.log(this.authMsg);
     } catch (e) {
       this.authMsg = '批准失败：' + (e as Error).message;
@@ -5078,7 +5079,7 @@ private async doBgInstall(): Promise<void> {
           .onClick(() => {
             this.denyAuth();
           })
-        Button('允许')
+        Button('允许此应用')
           .height(40).layoutWeight(1)
           .fontSize(this.sz(13)).fontWeight(FontWeight.Bold)
           .fontColor(this.th.onAccent)
@@ -5090,7 +5091,7 @@ private async doBgInstall(): Promise<void> {
       }
       .width('100%')
 
-      Text('不点也行：这条请求 60 秒后自动作废，作废即拒绝，调用方只能重试。')
+      Text('批准的是这个应用：它的全部能力都会放行，有效期按上面选的来。不点则这条请求超时作废，作废即拒绝，调用方只能重试。')
         .fontSize(this.sz(10)).fontColor(this.th.muted)
         .width('100%')
     }

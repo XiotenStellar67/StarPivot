@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "com.starpivot.xs",
     "vendor": "xiotenstellar67",
-    "versionCode": 10020109,
-    "versionName": "1.2.7.39",
+    "versionCode": 10020110,
+    "versionName": "1.2.7.40",
     "icon": "$media:app_icon",
     "label": "$string:app_name"
   }

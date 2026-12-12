@@ -2,7 +2,7 @@ import { AbilityConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { window } from '@kit.ArkUI';
 import { KeepAlive } from '../common/KeepAlive';
-import { Notifier } from 'starpivot_common';
+import { Notifier, AuthStore } from 'starpivot_common';
 
 export default class EntryAbility extends UIAbility {
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
@@ -16,6 +16,17 @@ export default class EntryAbility extends UIAbility {
     }).catch(() => {
       // 权限申请失败按「没有提醒」处理
     });
+    // [SP-FIX-SHAREPATH] 界面进程必须自己把 AuthStore 的共享路径立起来。
+    //
+    // 之前 init() 只在 ApiServer 里调用 —— 那是网关侧的初始化。可授权页在
+    // 界面进程读 listPending()，sharedPath 一直是空串，syncFromDisk() 在
+    // 第一行就 return，于是「待授权」永远显示为空：文件里明明躺着 pending，
+    // 界面上一个都没有，用户点了同意也没得点。
+    try {
+      AuthStore.get().initRead(this.context);
+    } catch (e) {
+      // 读不到队列就当作空，不影响应用本身启动
+    }
     // [SP-FORM] 冷启动也要认卡片参数。用户常常是「应用被划掉 → 点卡片」，
     // 这条路走的是 onCreate，不是 onNewWant —— 只处理后者等于没修。
     this.takeCardWant(want);
@@ -24,8 +35,11 @@ export default class EntryAbility extends UIAbility {
   /** 把卡片带来的 requestId 递给页面（冷启动与热启动共用） */
   private takeCardWant(want: Want): void {
     try {
-      const from: string = want.parameters === undefined ? '' : String(want.parameters['fromCard']);
-      if (from !== 'auth') {
+      // 卡片走 fromCard，通知走 fromNotify —— 两条入口都必须认，
+      // 否则「点通知进去批准不了」就是因为参数在中途被丢掉了。
+      const card: string = want.parameters === undefined ? '' : String(want.parameters['fromCard']);
+      const notify: string = want.parameters === undefined ? '' : String(want.parameters['fromNotify']);
+      if (card !== 'auth' && notify !== 'auth-pending') {
         return;
       }
       const rid: string = want.parameters === undefined ? '' : String(want.parameters['requestId']);

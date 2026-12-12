@@ -370,7 +370,7 @@ export class AuthStore {
    * 本来就只存在共享文件里，卡片要的也正是它 —— 所以跳过 preferences，直接认文件。
    */
   initRead(ctx: common.Context): void {
-    if (this.loaded) {
+    if (this.sharedPath.length > 0) {
       return;
     }
     try {
@@ -378,8 +378,10 @@ export class AuthStore {
     } catch (e) {
       this.sharedPath = '';
     }
-    this.loaded = true;
+    // 故意不设 loaded：init() 里那次 preferences 读取（旧格式迁移）还得照常发生。
+    // 这边只要把 sharedPath 立起来，后面的 syncFromDisk 就能工作。
     this.syncFromDisk();
+    this.sweepExpired();
   }
 
   /**
@@ -523,19 +525,18 @@ export class AuthStore {
       return out;
     }
     const g: Grant | null = this.findValid(caller, cap);
-    const m: CapMeta | null = capMeta(cap);
-    const each: boolean = m !== null && m.confirmEach;
     if (g === null) {
       out.verdict = 'need-approval';
       out.cap = cap;
       return out;
     }
-    if (each) {
-      out.verdict = 'need-approval';
-      out.cap = cap;
-      out.reason = 'confirm-each';
-      return out;
-    }
+    // [SP-APP-GRANT] 不再对「危险能力」逐次拦一道。
+    //
+    // 原来的设计是「即便授权过，每次调用仍要你再点一次」。但用户批准的是
+    // 「这个应用」，不是「这一次调用」。实际后果很糟：脚本连着调 10 次，
+    // 前 9 次全卡在弹窗上等一个人来点，人根本来不及，最后表现成
+    // 「明明批了还是用不了」。所以有有效授权就直接放行。
+    // each 仍用于界面提示（能力分组里标出危险项），但不再阻断调用。
     out.verdict = 'allow';
     out.cap = cap;
     return out;
@@ -629,6 +630,39 @@ export class AuthStore {
     }
     this.addAudit(req.callerName, req.cap, req.path, 'allow',
       ttlSeconds > 0 ? ('授权 ' + ttlLabel) : '仅此一次');
+    await this.persist();
+  }
+
+  /**
+   * [SP-APP-GRANT] 按应用批准：一次同意，这个调用方的全部能力都放行。
+   *
+   * 原来的粒度是「能力」—— 用户在弹窗里批了「命令行」，下次要用「写文件」
+   * 还得再来一遍，一个应用要弹十几次。而调用方本来就是同一个应用，用户心里
+   * 的模型是「我要不要信这个应用」，不是「我要不要信它的第 7 个接口」。
+   *
+   * 所以这里按 caller 一次性写过所有能力的授权（带 TTL）。判权逻辑不用改，
+   * findValid 照样按 (caller, cap) 命中，只是这回每条都命中得上。
+   */
+  async approveApp(req: PendingReq, ttlSeconds: number, ttlLabel: string): Promise<void> {
+    this.removePending(req.id);
+    if (ttlSeconds > 0) {
+      const caps: CapMeta[] = allCaps();
+      const keep: Grant[] = this.grants.filter((x: Grant) => x.caller !== req.caller);
+      const now: number = Date.now();
+      for (let i = 0; i < caps.length; i++) {
+        const g: Grant = new Grant();
+        g.caller = req.caller;
+        g.callerName = req.callerName;
+        g.cap = caps[i].id;
+        g.grantedAt = now;
+        g.expireAt = now + ttlSeconds * 1000;
+        g.ttlLabel = ttlLabel;
+        keep.push(g);
+      }
+      this.grants = keep;
+    }
+    this.addAudit(req.callerName, req.cap, req.path, 'allow',
+      ttlSeconds > 0 ? ('按应用授权全部能力 · ' + ttlLabel) : '仅此一次');
     await this.persist();
   }
 
