@@ -9,6 +9,8 @@
  */
 
 export { ApiServer } from './src/main/ets/common/ApiServer';
+// [SP-FIX-NOTIFY] 待授权提醒（通知栏）
+export { Notifier } from './src/main/ets/common/Notifier';
 export { ExecResult, HealthInfo, ProcessItem, Broker } from './src/main/ets/common/Broker';
 export { Gateway } from './src/main/ets/common/Gateway';
 export { LocalHdc } from './src/main/ets/common/LocalHdc';

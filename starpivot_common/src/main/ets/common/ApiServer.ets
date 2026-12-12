@@ -8,6 +8,7 @@ import { Gateway } from './Gateway';
 // 令牌强度判据与共享库其它契约同源，避免 ApiServer 自己写一套
 import { isStrongToken, TOKEN_WEAK_MSG } from './BackgroundSpec';
 // [SP-AUTH] 调用授权：令牌回答「知道口令吗」，授权回答「你是谁、能干什么」
+import { Notifier } from './Notifier';
 import { AuthStore, AuditItem, Grant, JudgeResult, PendingReq, CapMeta, capOfPath, capMeta,
   callerKey, callerLabel, allCaps, classifiedCount } from './AuthGrants';
 
@@ -656,6 +657,14 @@ export class ApiServer {
     const each: boolean = r.reason === 'confirm-each';
     const m: CapMeta | null = capMeta(r.cap);
     const capLabel: string = m === null ? r.cap : m.label;
+    // [SP-FIX-NOTIFY] 入队即提醒。放在网关里而不是界面里，是因为网关多半跑在
+    // worker 进程：用户根本没打开星枢，界面没有机会轮询到这条请求。
+    // 这一句是唯一能把「有人在等你批准」推到用户眼前的动作。
+    if (this.ctx !== null) {
+      Notifier.pendingApproval(this.ctx, req.id, capLabel, name, path).catch(() => {
+        // 通知失败不影响 403 的返回
+      });
+    }
     return '{"ok":false,"code":403,"stage":"auth","error":'
       + JSON.stringify(each
         ? ('该能力（' + capLabel + '）每次调用都需要你在星枢里手动确认，请在弹窗中点「允许本次」后重试')

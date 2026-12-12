@@ -3,6 +3,7 @@ import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
 import { wantAgent, WantAgent } from '@kit.AbilityKit';
 import { common } from '@kit.AbilityKit';
 import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
+import { window } from '@kit.ArkUI';
 import { WorkerCore } from '../core/WorkerCore';
 
 /** 与 AppScope/app.json5 的 bundleName 保持一致：wantAgent 需要它 */
@@ -122,7 +123,10 @@ function isTrustedCaller(want: Want, launchParam: AbilityConstant.LaunchParam): 
  * · onDestroy 停服务、停长时任务 —— 两者必须成对，否则系统会累计长时任务配额；
  * · 申请是**异步**的，可能在 onDestroy 之后才返回。必须记 destroyed 并在
  *   回调里补救式释放，否则会出现「Ability 已销毁但长时任务仍挂着」的泄漏。
- * · 不实现 onWindowStageCreate（无窗口）。
+ * · 实现 onWindowStageCreate 但**只为把窗口抹掉**：系统给 UIAbility 建的主窗口
+ *   躲不掉（这是 UIAbility 的固有行为，跟 loadContent 无关），所以拿到手就地
+ *   压成 1x1 全透明再 hide()。配合 module.json5 的 excludeFromMissions，
+ *   多任务界面既看不到卡片、也没有可见窗口。
  */
 export default class WorkerAbility extends UIAbility {
   private core: WorkerCore | null = null;
@@ -146,6 +150,64 @@ export default class WorkerAbility extends UIAbility {
   private rebuildGen: number = 0;
   /** [SP-FIX-ONE-KEEP] 长时任务正在申请中（防冷启动/重建并发双申请） */
   private keepAcquiring: boolean = false;
+
+  /**
+   * 把系统给我们建的主窗口彻底抹掉。
+   *
+   * 为什么需要这一步：UIAbility 只要被拉起，系统就会给它准备一个主窗口 ——
+   * 这跟「调不调 loadContent」无关，是 Component 容器的固有行为。于是哪怕
+   * worker 一行 UI 代码都没写，多任务里还是能看到一张空白卡片，激活后过几秒
+   * 还会弹出来。excludeFromMissions 只负责把它从任务列表藏掉，挡不住这个窗口。
+   *
+   * 这里按破坏性从轻到重依次处理，每步单独 try：某个 API 在某机型上不支持时
+   * 只丢那一步，不会让整个 Ability 起不来（窗口抹不干净是观感问题，
+   * Ability 起不来才是功能问题）。
+   */
+  onWindowStageCreate(windowStage: window.WindowStage): void {
+    console.info('[SP-WORKER] onWindowStageCreate：抹除主窗口');
+    let win: window.Window | null = null;
+    try {
+      win = windowStage.getMainWindowSync();
+    } catch (e) {
+      const err = e as BusinessError;
+      console.warn('[SP-WORKER] 取主窗口失败：' + err.code + ' ' + err.message);
+      return;
+    }
+
+    // ① 全透明：即便某一步没生效，也不会画出可见底色。
+    //    注意这个 API 是同步返回 void（不是 Promise），所以不能挂 .catch() ——
+    //    只能 try 包起来，否则 ArkTS 直接报 "Property 'catch' does not exist on type 'void'"。
+    try {
+      win.setWindowBackgroundColor('#00000000');
+    } catch (e) {
+      const err = e as BusinessError;
+      console.warn('[SP-WORKER] 背景透明失败：' + err.code);
+    }
+
+    // ② 压到 1x1：多任务预览图里几乎什么都看不到，也不占屏
+    win.resize(1, 1).catch((e: BusinessError) => {
+      console.warn('[SP-WORKER] resize 失败：' + e.code);
+    });
+
+    // ③ 不可点、不抢焦点：避免它把用户的操作吃掉
+    win.setWindowTouchable(false).catch((e: BusinessError) => {
+      console.warn('[SP-WORKER] setWindowTouchable 失败：' + e.code);
+    });
+    win.setWindowFocusable(false).catch((e: BusinessError) => {
+      console.warn('[SP-WORKER] setWindowFocusable 失败：' + e.code);
+    });
+
+    // ④ 不画状态栏与导航栏
+    win.setWindowSystemBarEnable([]).catch((e: BusinessError) => {
+      console.warn('[SP-WORKER] setWindowSystemBarEnable 失败：' + e.code);
+    });
+
+    // ⑤ 没有 hide() 可用 —— API 18 的 window.Window 没有这个方法
+    //    （试过，ArkTS 报 Property 'hide' does not exist on type 'Window'）。
+    //    所以靠上面几步把窗口压成「1x1 + 全透明 + 不可触摸 + 不抢焦点」：
+    //    它技术上还在，但不可见、点不到、多任务预览是一片空白。
+    //    长时任务由 backgroundModes 维持，不依赖窗口可见性，后台照常活着。
+  }
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     console.info('[SP-WORKER] WorkerAbility onCreate');

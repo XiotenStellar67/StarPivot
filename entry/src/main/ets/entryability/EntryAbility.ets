@@ -2,10 +2,20 @@ import { AbilityConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { window } from '@kit.ArkUI';
 import { KeepAlive } from '../common/KeepAlive';
+import { Notifier } from 'starpivot_common';
 
 export default class EntryAbility extends UIAbility {
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     hilog.info(0x0000, 'testTag', '%{public}s', 'Ability onCreate');
+    // [SP-FIX-NOTIFY] 通知权限只有带界面的进程能申请，worker 里调会直接失败。
+    // 所以在这里要一次：以后 worker 在后台收到外部调用时，才有办法把
+    // 「有人等你授权」推到通知栏 —— 否则用户得自己想起来回来看。
+    // 用户拒绝也不影响任何功能，只是没有提醒。
+    Notifier.requestPermission(this.context).then((on: boolean) => {
+      hilog.info(0x0000, 'testTag', '[SP-NOTIFY] 通知权限: %{public}s', on ? '已开启' : '未开启');
+    }).catch(() => {
+      // 权限申请失败按「没有提醒」处理
+    });
   }
 
   onSaveState(state: AbilityConstant.StateType, wantParams: Record<string, Object>): AbilityConstant.OnSaveResult {

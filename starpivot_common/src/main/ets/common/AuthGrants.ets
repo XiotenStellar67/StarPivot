@@ -1,5 +1,6 @@
 import { preferences } from '@kit.ArkData';
 import { common } from '@kit.AbilityKit';
+import { fileIo } from '@kit.CoreFileKit';
 
 /**
  * [SP-AUTH] 调用授权模型。
@@ -300,6 +301,24 @@ export class AuthStore {
   private store: preferences.Preferences | null = null;
   private pendingSeq: number = 0;
   private loaded: boolean = false;
+  /**
+   * [SP-FIX-XPROC] 跨进程共享文件的绝对路径。
+   *
+   * 为什么必须有这个东西：网关跑在 `:worker` 进程里（WorkerCore 自己 new 了一个
+   * ApiServer），而界面跑在主进程。AuthStore 是内存单例 —— 每个进程一份，
+   * 谁也看不见谁。于是 worker 收到外部调用、判定 need-approval、把请求塞进
+   * 自己那份 pending 队列，主进程轮询自己那份永远是空的。
+   * 结果就是：调用方那边一路 403 超时，用户这边一个弹窗都没见过。
+   *
+   * preferences 解决不了这个问题：它虽然落在同一个沙箱目录，但每个进程各持
+   * 一份内存缓存，写完不通知对方；而且 pending 队列压根没被持久化过。
+   * 所以改成「应用级共享目录里的一个 JSON 文件 + 每次读操作先看文件」。
+   * 用 ApplicationContext.filesDir 而不是 Context.filesDir —— 后者是模块级的，
+   * entry 和 entry_worker 会拿到两个不同目录。
+   */
+  private sharedPath: string = '';
+  /** 上次读到的原始内容，用来跳过没变化的重复解析 */
+  private lastRaw: string = '';
 
   /** 未授权请求等待用户拍板的窗口（毫秒） */
   static readonly PENDING_TTL_MS: number = 60000;
@@ -307,6 +326,12 @@ export class AuthStore {
   async init(ctx: common.Context): Promise<void> {
     if (this.loaded) {
       return;
+    }
+    // 应用级目录：同一 bundle 的所有进程（含 entry_worker）都指向同一个地方
+    try {
+      this.sharedPath = ctx.getApplicationContext().filesDir + '/auth-shared.json';
+    } catch (e) {
+      this.sharedPath = '';
     }
     try {
       this.store = await preferences.getPreferences(ctx, STORE_NAME);
@@ -318,10 +343,98 @@ export class AuthStore {
       // 读不出就按「有授权要求但表为空」处理：一切需批准，不放行
       this.loaded = true;
     }
+    // preferences 是旧格式（且不含 pending），共享文件才是多进程的真源；
+    // 文件存在就以它为准，不存在则把刚读到的旧数据写出去，完成迁移。
+    this.syncFromDisk();
+    if (this.lastRaw.length === 0) {
+      this.writeShared();
+    }
     this.sweepExpired();
   }
 
+  /**
+   * 从共享文件重新载入（跨进程同步的核心）。
+   *
+   * 每次「读」操作前调用：文件没变就一句话返回，变了就整体替换内存状态。
+   * 不做 mtime 比较 —— Stat.mtime 是秒级，同一秒内的两次写会漏检，
+   * 而这种漏检的表现恰好是「用户批了但调用方还是被拒」，最难查。
+   * 文件只有几 KB，直接读全文更省心。
+   */
+  private syncFromDisk(): void {
+    if (this.sharedPath.length === 0) {
+      return;
+    }
+    let raw: string = '';
+    try {
+      if (!fileIo.accessSync(this.sharedPath)) {
+        return;
+      }
+      raw = fileIo.readTextSync(this.sharedPath);
+    } catch (e) {
+      return;
+    }
+    if (raw.length === 0 || raw === this.lastRaw) {
+      return;
+    }
+    try {
+      const o: Record<string, Object> = JSON.parse(raw) as Record<string, Object>;
+      const en: Object | undefined = o['enabled'];
+      if (typeof en === 'boolean') {
+        this.enabled = en as boolean;
+      }
+      const gr: Object | undefined = o['grants'];
+      if (gr !== undefined) {
+        this.grants = this.parseGrants(JSON.stringify(gr));
+      }
+      const pe: Object | undefined = o['pending'];
+      if (pe !== undefined) {
+        this.pending = this.parsePending(JSON.stringify(pe));
+      }
+      const au: Object | undefined = o['audit'];
+      if (au !== undefined) {
+        this.audit = this.parseAudit(JSON.stringify(au));
+      }
+      const sq: Object | undefined = o['pendingSeq'];
+      if (typeof sq === 'number') {
+        this.pendingSeq = sq as number;
+      }
+      this.lastRaw = raw;
+    } catch (e) {
+      // 内容坏了就当没读到，继续用内存状态 —— 不能因为一个坏文件把网关打死
+    }
+  }
+
+  /** 把当前内存状态原子地写到共享文件（临时文件 + rename，避免读到半截 JSON） */
+  private writeShared(): void {
+    if (this.sharedPath.length === 0) {
+      return;
+    }
+    const body: string = JSON.stringify({
+      enabled: this.enabled,
+      grants: this.grants,
+      pending: this.pending,
+      audit: this.audit,
+      pendingSeq: this.pendingSeq,
+      at: Date.now()
+    });
+    const tmp: string = this.sharedPath + '.tmp';
+    try {
+      const f = fileIo.openSync(tmp, fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE
+        | fileIo.OpenMode.TRUNC);
+      try {
+        fileIo.writeSync(f.fd, body);
+      } finally {
+        fileIo.closeSync(f);
+      }
+      fileIo.renameSync(tmp, this.sharedPath);
+      this.lastRaw = body;
+    } catch (e) {
+      // 写不了就退化到进程内状态：功能不完整，但网关不能因此停摆
+    }
+  }
+
   isEnabled(): boolean {
+    this.syncFromDisk();
     return this.enabled;
   }
 
@@ -339,17 +452,20 @@ export class AuthStore {
 
   /** 当前有效授权清单（已剔除过期） */
   listGrants(): Grant[] {
+    this.syncFromDisk();
     this.sweepExpired();
     return this.grants;
   }
 
   /** 待确认队列（已剔除过期） */
   listPending(): PendingReq[] {
+    this.syncFromDisk();
     this.sweepPending();
     return this.pending;
   }
 
   listAudit(): AuditItem[] {
+    this.syncFromDisk();
     return this.audit;
   }
 
@@ -361,6 +477,9 @@ export class AuthStore {
    */
   judge(caller: string, cap: string, method: string, path: string, bodyHint: string,
         callerName: string): JudgeResult {
+    // 先对齐另一个进程可能刚写下的授权 —— 否则用户在界面上点了「允许」，
+    // 网关这边仍在用旧的空表判定，表现就是「批了没用」。
+    this.syncFromDisk();
     const out: JudgeResult = new JudgeResult();
     if (!this.enabled) {
       out.verdict = 'disabled';
@@ -394,6 +513,7 @@ export class AuthStore {
 
   /** 已有的有效授权记录 */
   findValid(caller: string, cap: string): Grant | null {
+    this.syncFromDisk();
     const now: number = Date.now();
     for (let i = 0; i < this.grants.length; i++) {
       const g: Grant = this.grants[i];
@@ -412,6 +532,8 @@ export class AuthStore {
    */
   enqueue(caller: string, callerName: string, cap: string, method: string, path: string,
           bodyHint: string): PendingReq {
+    // 入队前先同步：避免两个进程各攒一份重复的待确认请求
+    this.syncFromDisk();
     this.sweepPending();
     for (let i = 0; i < this.pending.length; i++) {
       const p: PendingReq = this.pending[i];
@@ -543,6 +665,8 @@ export class AuthStore {
   }
 
   private async persist(): Promise<void> {
+    // [SP-FIX-XPROC] 先写跨进程共享文件 —— 这才是另一个进程能看见的唯一途径。
+    this.writeShared();
     if (this.store === null) {
       return;
     }
@@ -554,6 +678,31 @@ export class AuthStore {
     } catch (e) {
       // 落盘失败不抛出：本轮仍然按内存里的事实判定，下次启动退化到「无授权」
     }
+  }
+
+  /** 解析待确认队列（跨进程共享文件用） */
+  private parsePending(raw: string): PendingReq[] {
+    const out: PendingReq[] = [];
+    try {
+      const arr: object[] = JSON.parse(raw) as object[];
+      for (let i = 0; i < arr.length; i++) {
+        const o: Record<string, string> = arr[i] as Record<string, string>;
+        const r: PendingReq = new PendingReq();
+        r.id = s(o, 'id');
+        r.caller = s(o, 'caller');
+        r.callerName = s(o, 'callerName');
+        r.cap = s(o, 'cap');
+        r.method = s(o, 'method');
+        r.path = s(o, 'path');
+        r.bodyHint = s(o, 'bodyHint');
+        r.createdAt = Number(s(o, 'createdAt'));
+        r.expireAt = Number(s(o, 'expireAt'));
+        out.push(r);
+      }
+    } catch (e) {
+      // 坏数据按空队列处理
+    }
+    return out;
   }
 
   private parseGrants(raw: string): Grant[] {
