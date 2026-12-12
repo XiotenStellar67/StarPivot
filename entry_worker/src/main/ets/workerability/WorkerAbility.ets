@@ -25,18 +25,20 @@ const PROGRESS_TICK_MS: number = 5 * 60 * 1000;
  * 拼起来才是完整判据。低于 26 的系统上这两个字段根本不存在（读到 undefined），
  * 所以必须先 typeof 判型再比较，不能直接拿 undefined 去比大小。
  */
+/**
+ * 当前 SDK 上刷新长时任务通知的可用性。
+ *
+ * [SP-FIX-API18] 原实现基于 API 26.0.1 的 updateDataTransferProgress +
+ * ProgressInfo/DataTransferProgress，但本机 SDK（HarmonyOS 5.1.0 / API 18）
+ * 的类型定义里没有这些成员，编译直接失败；ArkTS 又禁止把命名空间当对象访问
+ * （arkts-no-ns-as-obj），所以不能靠索引绕开。
+ *
+ * 改用它本机确实提供的 updateBackgroundRunning(context, bgModes)：
+ * 重新提交长时任务的 backgroundModes，系统会刷新对应的通知。
+ * 这条路径从 API 12 起就存在，比 26.0.1 通用得多。
+ */
 function isProgressApiSupported(): boolean {
-  const major: number = deviceInfo.sdkApiVersion;
-  if (major !== 26) {
-    return major > 26;
-  }
-  const minor: number = deviceInfo.sdkMinorApiVersion;
-  const patch: number = deviceInfo.sdkPatchApiVersion;
-  if (typeof minor !== 'number' || typeof patch !== 'number') {
-    return false;
-  }
-  // 26.0.0 → false；26.0.1 及以上 → true
-  return minor > 0 || patch >= 1;
+  return typeof backgroundTaskManager.updateBackgroundRunning === 'function';
 }
 
 /**
@@ -510,13 +512,12 @@ export default class WorkerAbility extends UIAbility {
   private releaseDetached(ctx: common.Context, id: number): void {
     try {
       if (id > 0) {
-        backgroundTaskManager.stopBackgroundRunning(ctx, id).then(() => {
-          console.info('[SP-WORKER] 已按 id 释放长时任务 ' + id);
-        }).catch((e: BusinessError) => {
-          console.warn('[SP-WORKER] 按 id 释放失败，改用 context 释放：' + e.message);
-          backgroundTaskManager.stopBackgroundRunning(ctx).catch((e2: BusinessError) => {
-            console.warn('[SP-WORKER] context 释放也失败：' + e2.message);
-          });
+        // [SP-FIX-API18] 本机 SDK 只有 stopBackgroundRunning(context) 单参重载，
+        // 带 continuousTaskId 的版本在类型定义里不存在。按 context 释放对
+        // 同一个 context 等效，所以直接用单参版本。
+        console.info('[SP-WORKER] 释放长时任务 id=' + id + '（按 context）');
+        backgroundTaskManager.stopBackgroundRunning(ctx).catch((e: BusinessError) => {
+          console.warn('[SP-WORKER] 释放长时任务失败：' + e.message);
         });
       } else {
         backgroundTaskManager.stopBackgroundRunning(ctx).catch((e: BusinessError) => {
@@ -573,27 +574,18 @@ export default class WorkerAbility extends UIAbility {
       // 只靠它们的话「每 5 分钟有一次变化」不成立。序号写进文本，必变。
       this.tickSeq = this.tickSeq + 1;
       const served: number = this.core !== null ? this.core.servedCount() : 0;
-      const info: backgroundTaskManager.ProgressInfo = {
-        title: '星枢后台托管',
-        fileName: '网关运行中 · 心跳 #' + this.tickSeq + ' · 已服务 ' + served + ' 次 · ' + bytes + ' 字节',
-        // 不填 progressValue：不显示进度环（见方法头注释 [SP-FIX-NOPROGRESS]）
-        // 100% 时不要响铃：这不是真的下载完成，别打扰用户
-        isMute: true
-      };
-      const progress: backgroundTaskManager.DataTransferProgress = {
-        continuousTaskId: this.taskId,
-        wantAgent: this.agent,
-        progressInfo: info
-      };
-      // [SP-FIX-API264] 门槛判据见文件头 isProgressApiSupported()：
-      // 必须精确到 26.0.1，`>= 26` 会把 26.0.0 误放行。
+      // [SP-FIX-API18] 用 updateBackgroundRunning 刷新长时任务。
+      // 它会重新提交 backgroundModes，系统据此更新通知内容与保活状态。
       if (isProgressApiSupported()) {
-        backgroundTaskManager.updateDataTransferProgress(ctx, progress);
-        console.info('[SP-WORKER] 进度心跳 #' + this.tickSeq + '，累计 ' + bytes + ' 字节');
+        const modes: string[] = ['dataTransfer'];
+        backgroundTaskManager.updateBackgroundRunning(ctx, modes).then(() => {
+          console.info('[SP-WORKER] 长时任务心跳 #' + this.tickSeq
+            + '，累计 ' + bytes + ' 字节，已服务 ' + served + ' 次');
+        }).catch((e: BusinessError) => {
+          console.warn('[SP-WORKER] 刷新长时任务失败（不影响服务）：' + e.message);
+        });
       } else {
-        console.info('[SP-WORKER] 系统 API ' + deviceInfo.sdkApiVersion + '.'
-          + deviceInfo.sdkMinorApiVersion + '.' + deviceInfo.sdkPatchApiVersion
-          + ' < 26.0.1，不支持 updateDataTransferProgress，本机长时任务只能依赖系统默认策略');
+        console.info('[SP-WORKER] 该 SDK 无 updateBackgroundRunning，长时任务依赖系统默认策略');
       }
     } catch (e) {
       console.warn('[SP-WORKER] 进度更新失败（不影响服务）：' + (e as BusinessError).message);
