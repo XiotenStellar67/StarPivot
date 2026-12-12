@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "StarPivot API demo client"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "Call StarPivot capabilities over the local gateway"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "XS Toolbox"
+    }
+  ]
+}

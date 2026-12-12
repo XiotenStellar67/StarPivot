@@ -1,0 +1,77 @@
+{
+  "module": {
+    "name": "entry",
+    "type": "entry",
+    "description": "$string:module_desc",
+    "mainElement": "EntryAbility",
+    "srcEntry": "./ets/myabilitystage/MyAbilityStage.ets",
+    "deviceTypes": [
+      "phone",
+      "tablet",
+      "2in1"
+    ],
+    "deliveryWithInstall": true,
+    "installationFree": false,
+    "pages": "$profile:main_pages",
+    "requestPermissions": [
+      // http/socket 走本机回环与 broker 通信
+      {
+        "name": "ohos.permission.INTERNET"
+      },
+      // 1.2.2 起：后台保活走系统长时任务，这是长时任务的必备权限（normal 级，系统直接授予）
+      {
+        "name": "ohos.permission.KEEP_BACKGROUND_RUNNING"
+      },
+      // 定位只用于申请 location 类型长时任务，坐标不保存、不上传、不写日志。
+      // 平板无法使用 taskKeeping，需要这一个才能稳定拿到长时任务。
+      {
+        "name": "ohos.permission.APPROXIMATELY_LOCATION",
+        "reason": "$string:reason_location",
+        "usedScene": {
+          "abilities": [
+            "EntryAbility"
+          ],
+          "when": "inuse"
+        }
+      },
+      {
+        "name": "ohos.permission.LOCATION",
+        "reason": "$string:reason_location",
+        "usedScene": {
+          "abilities": [
+            "EntryAbility"
+          ],
+          "when": "inuse"
+        }
+      }
+    ],
+    "abilities": [
+      {
+        "name": "EntryAbility",
+        "srcEntry": "./ets/entryability/EntryAbility.ets",
+        "description": "$string:EntryAbility_desc",
+        "icon": "$media:appicon_pivot",
+        "label": "$string:EntryAbility_label",
+        "startWindowIcon": "$media:appicon_pivot",
+        "startWindowBackground": "$color:start_window_background",
+        "exported": true,
+        // 长时任务类型：taskKeeping（PC/2in1）→ location（平板/手机，需授权）→ dataTransfer（兜底）
+        "backgroundModes": [
+          "taskKeeping",
+          "location",
+          "dataTransfer"
+        ],
+        "skills": [
+          {
+            "entities": [
+              "entity.system.home"
+            ],
+            "actions": [
+              "action.system.home"
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

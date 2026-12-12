@@ -1,0 +1,24 @@
+{
+  "module": {
+    "name": "entry_test",
+    "type": "feature",
+    "deviceTypes": [
+      "phone",
+      "tablet",
+      "2in1"
+    ],
+    "deliveryWithInstall": true,
+    "installationFree": false,
+    // 独立进程 —— 这是「删后台即掉线」的解。
+    //
+    // 原来 worker 和主应用共用 com.starpivot.xs 这一个进程：用户从最近任务
+    // 划掉主应用，系统杀掉的就是那个进程，worker 里的 HTTP 服务跟着一起没。
+    // 模块声明自己的 process 之后，测试模块跑在 :worker 这个独立进程里，
+    // 主应用被划掉只是主应用那个进程被回收，worker 进程不受影响，端口不断。
+    "process": ":worker",
+    "testRunner": {
+      "name": "OpenHarmonyTestRunner",
+      "srcPath": "ets/testrunner/OpenHarmonyTestRunner.ets"
+    }
+  }
+}

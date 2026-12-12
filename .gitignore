@@ -1,0 +1,23 @@
+# HarmonyOS / DevEco 构建产物
+entry/build/
+build/
+.hvigor/
+oh_modules/
+.preview/
+.idea/
+dist/
+
+# 本机配置与签名材料（切勿提交）
+local.properties
+signing/
+*.p12
+*.p7b
+*.cer
+*.hap
+*.hsp
+
+# 日志与临时文件
+*.log
+build.log
+Thumbs.db
+.DS_Store
