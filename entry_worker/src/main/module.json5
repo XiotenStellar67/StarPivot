@@ -56,7 +56,17 @@
         "launchType": "singleton",
         // 长时任务：靠 backgroundModes 维持后台活着，与窗口可见性无关 ——
         // 所以 onWindowStageCreate 里 hide() 掉窗口不会把任务停掉。
+        // [SP-FIX-KEEPMODE] dataTransfer 是系统最严的一类：它要求你**持续上报
+        // 传输进度**（updateBackgroundRunning），不上报就撤任务。星枢网关是被动
+        // 监听，大部分时间根本没有流量，系统判定「你在假装传输」→ 直接撤销：
+        //   foundation/KeepAlive: bundle is not set keep-alive
+        //   HandleOnContinuousTaskStop: no subscriber, taskId:132
+        //   CONTINUOUS_TASK: null callback Type: continuousTaskCancel
+        // 真机上表现就是「点了激活后台，几秒后自己没了」。
+        // taskKeeping 才是「我需要长期活着」这个场景的合法类型，放在第一位；
+        // dataTransfer 留作兜底（真有传输时它更稳）。
         "backgroundModes": [
+          "taskKeeping",
           "dataTransfer"
         ]
       }

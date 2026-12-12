@@ -292,7 +292,7 @@ export default class WorkerAbility extends UIAbility {
       this.acquireKeepAlive(ctx);
     } else if (this.keepOn) {
       // 重建后也要把类型透回网关，否则 /v1/ping 的 keepAlive 又变空串
-      c.setKeepAlive('dataTransfer');
+      c.setKeepAlive('taskKeeping');
     }
     c.start(() => {
       this.onCoreExit(c);
@@ -541,7 +541,12 @@ export default class WorkerAbility extends UIAbility {
         return;
       }
       this.agent = agent;
-      backgroundTaskManager.startBackgroundRunning(ctx, ['dataTransfer'], agent)
+      // [SP-FIX-KEEPMODE] 用 taskKeeping 申请。dataTransfer 要求持续上报传输
+      // 进度，网关是被动监听、多数时间没有流量，系统几十秒内就撤：
+      //   foundation/KeepAlive: bundle is not set keep-alive
+      //   HandleOnContinuousTaskStop: no subscriber, taskId:132
+      // 这是「点了激活后台，几秒后自己没了」的直接原因。
+      backgroundTaskManager.startBackgroundRunning(ctx, ['taskKeeping'], agent)
         .then((notif: backgroundTaskManager.ContinuousTaskNotification) => {
           const id: number = notif.continuousTaskId || 0;
           if (this.destroyed) {

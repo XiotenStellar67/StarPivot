@@ -42,9 +42,14 @@ const REFRESH_MS: number = 240000;
  * 我们不需要定位，不该为了保活去骗一个定位权限。
  */
 const MODES: string[] = [
-  'dataTransfer',
+  // [SP-FIX-KEEPMODE] taskKeeping 提到第一位。
+  // dataTransfer 要求持续上报传输进度，网关这种被动监听场景拿不到进度，
+  // 系统会在几十秒内撤任务（真机日志：bundle is not set keep-alive /
+  // HandleOnContinuousTaskStop / continuousTaskCancel）。taskKeeping 是
+  // 「需要长期运行」的合法类型，不需要进度，才是这里该用的。
+  'taskKeeping',
   'multiDeviceConnection',
-  'taskKeeping'
+  'dataTransfer'
 ];
 
 export type KeepListener = (running: boolean, mode: string, msg: string) => void;
