@@ -543,6 +543,10 @@ export class AuthStore {
         p.path = path;
         p.bodyHint = bodyHint;
         p.expireAt = Date.now() + AuthStore.PENDING_TTL_MS;
+        // [SP-FIX-XPROC-2] 刷新也得写出去。这里原来直接 return，于是「入队」
+        // 只改了本进程内存 —— 另一个进程（界面）读文件时 pending 永远是空的，
+        // 表现就是「调用方收到 403，但星枢里一个待办都没有」。
+        this.writeShared();
         return p;
       }
     }
@@ -558,6 +562,8 @@ export class AuthStore {
     req.createdAt = Date.now();
     req.expireAt = req.createdAt + AuthStore.PENDING_TTL_MS;
     this.pending.push(req);
+    // 同上：不写盘等于没入队。
+    this.writeShared();
     return req;
   }
 
@@ -647,7 +653,12 @@ export class AuthStore {
         this.addAudit(p.callerName, p.cap, p.path, 'expire', '用户未在窗口内处理');
       }
     }
+    // 真删掉了才回写：过期项留在文件里会让另一个进程反复看到「已失效的待办」
+    const dropped: boolean = keep.length !== this.pending.length;
     this.pending = keep;
+    if (dropped) {
+      this.writeShared();
+    }
   }
 
   private addAudit(callerName: string, cap: string, path: string, result: string, note: string): void {
