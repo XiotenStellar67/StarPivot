@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 1.2.7.33 签名与打包：三件产物
+# 1.2.7.34 签名与打包：三件产物
 #   StarPivot-<ver>-signed.hap   星枢主包（含授权页 + 免责声明）
 #   worker-<ver>.hap             后台 worker（独立分发，不再内嵌）
 #   XSTools-<ver>-signed.hap     XS工具箱（含授权自检 + 403 提示）
@@ -24,7 +24,7 @@ XS_BUNDLE=$(python3 "$PROJ/tools/read-app-json5.py" "$PROJ/XS工具箱/AppScope/
 
 CRT="$PROJ/sign/OpenHarmonyApplication.pem"
 TMPL="$PROJ/sign/profile.json"
-DIST="$PROJ/dist-12733"
+DIST="$PROJ/dist-${VNAME//./}"
 mkdir -p "$DIST"
 
 [[ -f "$CRT" ]] || { echo "缺少证书链：$CRT" >&2; exit 1; }
