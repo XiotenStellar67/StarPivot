@@ -2,7 +2,7 @@
 
 > 星枢（StarPivot）网关的图形化调用端。星枢本体只保留终端，其余六个工具页（屏幕 / 进程 / 文件 / 应用 / 解锁 / 诊断）全部搬到这里，走同一套 HTTP 接口。
 
-**包名** `com.starpivot.tools.xs` ｜ **版本** 1.0.0（versionCode 1000000）｜ **平台** HarmonyOS / OpenHarmony，API 12+ ｜ **许可** MIT
+**包名** `com.starpivot.tools.xs` ｜ **版本** 1.0.1（versionCode 1000001）｜ **平台** HarmonyOS / OpenHarmony，API 12+ ｜ **许可** MIT
 
 需要先装 **星枢 StarPivot ≥ 1.2.2**（当前发布版 1.2.7.1）。
 
@@ -20,7 +20,36 @@ XS工具箱 ──HTTP 127.0.0.1:18790 + Token──> 星枢网关 ──> hdcd(
 
 ---
 
-## 二、首次配置
+## 二、代码结构
+
+按职责分四层，界面层不再直接碰网络：
+
+```
+entry/src/main/ets/
+├── api/
+│   └── Client.ets      网关客户端：callApi（唯一网络出口）+ Gateway 的 48 个静态方法 + 接口类型
+├── common/
+│   ├── Theme.ets       色板、字号、背景/强调色预设、导航常量
+│   ├── Utils.ets       16 个纯函数：路径、扩展名、ls 解析、大小格式化
+│   └── WarmUp.ets      内存预热
+├── entryability/
+│   └── EntryAbility.ets
+└── pages/
+    └── Index.ets       只剩 struct Index：状态与九个工具页的界面
+```
+
+几个约定：
+
+- **端点只能通过 `Api.setEndpoint(port, token)` 改**。`Api.port` / `Api.token`
+  是静态字段，直接赋值能编译但绕过了默认值兜底（端口填空会变成半截地址）。
+- **换肤调 `applyThemeColors()`，改字号调 `setFontScale()`**。色板是
+  `export let` 活引用，外面只读；跨模块给它赋值不会生效。
+- **界面层不直接 `import { http }`**。要加接口就在 `Client.ets` 里加
+  `Gateway` 的静态方法，一个出口好排查。
+
+---
+
+## 三、首次配置
 
 1. 打开星枢 → 底部「接口」页，复制 **端口** 和 **令牌**；
 2. 打开 XS工具箱 → 「连接」页，填端口（默认 18790）和令牌；
@@ -30,7 +59,7 @@ XS工具箱 ──HTTP 127.0.0.1:18790 + Token──> 星枢网关 ──> hdcd(
 
 ---
 
-## 三、六个工具页
+## 四、六个工具页
 
 | 页面 | 能做什么 |
 |---|---|
@@ -45,7 +74,7 @@ XS工具箱 ──HTTP 127.0.0.1:18790 + Token──> 星枢网关 ──> hdcd(
 
 ---
 
-## 四、构建
+## 五、构建
 
 ```bash
 # 需要 DevEco command-line-tools 在 ~/ohos/command-line-tools
@@ -60,7 +89,7 @@ XS工具箱 ──HTTP 127.0.0.1:18790 + Token──> 星枢网关 ──> hdcd(
 
 ---
 
-## 五、已知限制
+## 六、已知限制
 
 1. 依赖星枢在跑，星枢被系统杀掉后工具页全部报连接失败；
 2. 没有离线模式，所有操作都是实时 HTTP 调用；

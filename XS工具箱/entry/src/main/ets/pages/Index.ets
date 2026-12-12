@@ -8,548 +8,16 @@ import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { display, window } from '@kit.ArkUI';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { DEFAULT_TARGETS, WarmTarget, WarmResult, buildCmd, parseBytes, humanBytes, parseMemDump, MemStat, report } from '../common/WarmUp';
+import { Api, callApi, relText, toExec, Gateway, Rel, ProcessItem, HealthInfo, ExecResult, FileItem, AppEntry, DfxCase } from '../api/Client';
+import { tokens, dfxClassify, probePath, fontScaleOf, sq, num, parseLs, joinPath, baseName,
+  extOf, isImageExt, isTextExt, mimeOf, dirnameOf, fmtSize, appTitle } from '../common/Utils';
+import { BG, BG_DEEP, CARD, CARD2, ACCENT, ACCENT_DIM, ACCENT_SOFT, OKC, WARN, TEXT, MUTED,
+  LINE, ON_ACCENT, DEL_BG, DEL_TX, fsz, applyThemeColors, setFontScale,
+  BG_PRESETS, ACC_PRESETS, NAV_LABELS, NAV_SUBS, BgPreset, AccPreset } from '../common/Theme';
 
 const STORE: string = 'xstools';
 /** 长列表最多渲染这么多行：进程/应用动辄上百，全量建节点会明显卡顿 */
 const LIST_CAP: number = 240;
-/** 星枢网关地址，全应用只在这里改 */
-let API_PORT: string = '18790';
-let API_TOKEN: string = '';
-
-interface Rel {
-  ok: boolean;
-  code?: number;
-  out?: string;
-  err?: string;
-  error?: string;
-  count?: number;
-  items?: ProcessItem[];
-  base64?: string;
-  mime?: string;
-  json?: string;
-  size?: number;
-  caps?: string[];
-  service?: string;
-  version?: string;
-  broker?: boolean;
-  keepAlive?: string;
-  port?: number;
-  /** [SP-AUTH] /v1/auth/self 的回包里带总开关状态 */
-  enabled?: boolean;
-  /** 已分类端点数量，自检时顺带展示覆盖率 */
-  classified?: number;
-  /** 403 回包里的能力名与请求 id */
-  capLabel?: string;
-  requestId?: string;
-}
-
-interface ProcessItem {
-  pid: number;
-  name: string;
-  uid: string;
-}
-
-interface HealthInfo {
-  sn: string;
-  hdc: string;
-}
-
-class ExecResult {
-  code: number = 0;
-  out: string = '';
-  err: string = '';
-
-  constructor(code: number, out: string, err: string) {
-    this.code = code;
-    this.out = out;
-    this.err = err;
-  }
-}
-
-interface B64Req {
-  path: string;
-  expect: number;
-}
-
-/** 唯一网络出口：所有请求都打到 127.0.0.1 的星枢网关 */
-async function callApi(path: string, body: string, timeout: number = 30000): Promise<Rel> {
-  const req = http.createHttp();
-  const hd: Record<string, string> = {
-    'Content-Type': 'application/json',
-    'X-StarPivot-Token': API_TOKEN,
-    // [SP-AUTH] 自报身份：星枢的授权弹窗靠这个显示「谁在申请」。
-    // 这只是声明，不是凭证 —— 星枢对它的可信度有明确标注。
-    'X-StarPivot-Caller': 'XS工具箱'
-  };
-  const opt: http.HttpRequestOptions = {
-    method: http.RequestMethod.POST,
-    header: hd,
-    extraData: body,
-    connectTimeout: timeout < 4000 ? timeout : 4000,
-    readTimeout: timeout
-  };
-  let txt: string = '';
-  try {
-    const res = await req.request('http://127.0.0.1:' + API_PORT + path, opt);
-    if (typeof res.result === 'string') {
-      txt = res.result as string;
-    }
-    if (res.responseCode === 401) {
-      req.destroy();
-      const bad: Rel = { ok: false, code: 401, error: '令牌不匹配（401），请回星枢「接口」页重新复制' };
-      return bad;
-    }
-    // [SP-AUTH] 403 = 星枢要求授权。后端已经写好给人看的中文提示（含能力名与操作指引），
-    // 直接透传比在客户端另编一句更准 —— 客户端不知道对方的分组表长什么样。
-    if (res.responseCode === 403) {
-      req.destroy();
-      let why: string = '';
-      let cap: string = '';
-      try {
-        const o: Record<string, string> = JSON.parse(txt) as Record<string, string>;
-        const e: string | undefined = o['error'];
-        const c: string | undefined = o['capLabel'];
-        why = typeof e === 'string' ? e : '';
-        cap = typeof c === 'string' ? c : '';
-      } catch (e) {
-      }
-      const denied: Rel = {
-        ok: false,
-        code: 403,
-        error: (why.length > 0 ? why
-          : ('未被授权调用（' + (cap.length > 0 ? cap : path) + '），请到星枢「授权」页批准后重试'))
-          + '\n（本次操作未执行）'
-      };
-      return denied;
-    }
-  } catch (e) {
-    req.destroy();
-    const dead: Rel = { ok: false, error: '连不上 127.0.0.1:' + API_PORT + '，请先打开星枢并启动本地网关' };
-    return dead;
-  }
-  req.destroy();
-  if (txt.length === 0) {
-    const empty: Rel = { ok: false, error: '响应为空' };
-    return empty;
-  }
-  let rel: Rel = { ok: false, error: '响应不是 JSON' };
-  try {
-    rel = JSON.parse(txt) as Rel;
-  } catch (e) {
-    rel = { ok: false, error: '响应不是 JSON：' + txt.substring(0, 120) };
-  }
-  return rel;
-}
-
-function relText(r: Rel): string {
-  if (r.error !== undefined && r.error.length > 0) {
-    return r.error;
-  }
-  if (r.err !== undefined && r.err.length > 0) {
-    return r.err;
-  }
-  if (r.ok) {
-    return 'ok';
-  }
-  return '调用失败';
-}
-
-function toExec(r: Rel): ExecResult {
-  const out: string = r.out === undefined ? '' : r.out;
-  const err: string = r.err === undefined ? '' : r.err;
-  if (r.error !== undefined && r.error.length > 0) {
-    return new ExecResult(-1, out, r.error);
-  }
-  const code: number = r.code === undefined ? (r.ok ? 0 : -1) : r.code;
-  return new ExecResult(code, out, err);
-}
-
-/**
- * Gateway：与星枢本体的同名类接口完全一致，但这里不发本地命令，
- * 而是把每个调用翻译成一次 127.0.0.1 上的 HTTP 请求。
- * 页面代码因此可以原样复用。
- */
-class Gateway {
-  static active: string = 'http';
-  static lastError: string = '';
-
-  static async init(ctx: common.UIAbilityContext): Promise<void> {
-  }
-
-  static async setMode(ctx: common.UIAbilityContext, m: string): Promise<void> {
-  }
-
-  static async health(): Promise<HealthInfo | null> {
-    const r: Rel = await callApi('/v1/ping', '{}');
-    if (!r.ok) {
-      Gateway.lastError = relText(r);
-      return null;
-    }
-    const h: HealthInfo = { sn: '127.0.0.1:' + API_PORT, hdc: 'r' + (r.version === undefined ? '?' : r.version) };
-    return h;
-  }
-
-  static async exec(cmd: string, timeout: number): Promise<ExecResult> {
-    return toExec(await callApi('/v1/shell', '{"cmd":' + JSON.stringify(cmd) + '}'));
-  }
-
-  static async execMarked(cmd: string, timeout: number): Promise<ExecResult> {
-    return Gateway.exec(cmd, timeout);
-  }
-
-  static async deviceInfo(): Promise<ExecResult> {
-    return toExec(await callApi('/v1/device', '{}'));
-  }
-
-  static async capture(w: number, h: number): Promise<string> {
-    const r: Rel = await callApi('/v1/screen/capture',
-      '{"width":' + String(w) + ',"height":' + String(h) + '}');
-    if (!r.ok || r.base64 === undefined) {
-      Gateway.lastError = relText(r);
-      return '';
-    }
-    return r.base64;
-  }
-
-  static async tap(x: number, y: number): Promise<ExecResult> {
-    return toExec(await callApi('/v1/screen/tap', '{"x":' + String(x) + ',"y":' + String(y) + '}'));
-  }
-
-  static async swipe(x1: number, y1: number, x2: number, y2: number, d: number): Promise<ExecResult> {
-    return toExec(await callApi('/v1/screen/swipe', '{"x1":' + String(x1) + ',"y1":' + String(y1) +
-      ',"x2":' + String(x2) + ',"y2":' + String(y2) + ',"duration":' + String(d) + '}'));
-  }
-
-  static async keyEvent(k: string): Promise<ExecResult> {
-    return toExec(await callApi('/v1/screen/key', '{"key":' + JSON.stringify(k) + '}'));
-  }
-
-  static async inputText(t: string): Promise<ExecResult> {
-    return toExec(await callApi('/v1/screen/text', '{"text":' + JSON.stringify(t) + '}'));
-  }
-
-  static async wake(): Promise<ExecResult> {
-    return toExec(await callApi('/v1/screen/wake', '{}'));
-  }
-
-  static async unlock(pin: string, delay: number, gap: number, w: number, h: number, off: boolean): Promise<ExecResult> {
-    return toExec(await callApi('/v1/screen/unlock', '{"delay":' + String(delay) + ',"gap":' + String(gap) +
-      ',"off":' + (off ? 'true' : 'false') + '}'));
-  }
-
-  static async processText(): Promise<ExecResult> {
-    const r: Rel = await callApi('/v1/process/list', '{}');
-    if (!r.ok || r.items === undefined) {
-      return toExec(r);
-    }
-    return new ExecResult(0, JSON.stringify(r.items), '');
-  }
-
-  static parseProcess(text: string): ProcessItem[] {
-    const out: ProcessItem[] = [];
-    const t: string = text.trim();
-    if (t.startsWith('[')) {
-      try {
-        const arr: ProcessItem[] = JSON.parse(t) as ProcessItem[];
-        return arr;
-      } catch (e) {
-        return out;
-      }
-    }
-    const lines: string[] = t.split('\n');
-    for (let i = 0; i < lines.length; i++) {
-      const cols: string[] = lines[i].trim().split(' ');
-      const keep: string[] = [];
-      for (let k = 0; k < cols.length; k++) {
-        if (cols[k].length > 0) {
-          keep.push(cols[k]);
-        }
-      }
-      if (keep.length < 3) {
-        continue;
-      }
-      const pid: number = parseInt(keep[1]);
-      if (isNaN(pid)) {
-        continue;
-      }
-      const it: ProcessItem = { pid: pid, name: keep[keep.length - 1], uid: keep[0] };
-      out.push(it);
-    }
-    return out;
-  }
-
-  static async killProcess(pid: number): Promise<ExecResult> {
-    return toExec(await callApi('/v1/process/kill', '{"pid":' + String(pid) + '}'));
-  }
-
-  static async procDetail(pid: number): Promise<ExecResult> {
-    return toExec(await callApi('/v1/process/detail', '{"pid":' + String(pid) + '}'));
-  }
-
-  static async listDir(p: string): Promise<ExecResult> {
-    return toExec(await callApi('/v1/file/list', '{"path":' + JSON.stringify(p) + '}'));
-  }
-
-  static async readFile(p: string): Promise<ExecResult> {
-    return toExec(await callApi('/v1/file/read', '{"path":' + JSON.stringify(p) + '}'));
-  }
-
-  static async writeFile(p: string, c: string): Promise<ExecResult> {
-    return toExec(await callApi('/v1/file/write', '{"path":' + JSON.stringify(p) +
-      ',"content":' + JSON.stringify(c) + '}'));
-  }
-
-  static async removeFile(p: string): Promise<ExecResult> {
-    return toExec(await callApi('/v1/file/remove', '{"path":' + JSON.stringify(p) + '}'));
-  }
-
-  static async appList(): Promise<ExecResult> {
-    return toExec(await callApi('/v1/app/list', '{}'));
-  }
-
-  static async appDetail(b: string): Promise<ExecResult> {
-    const r: Rel = await callApi('/v1/app/detail', '{"bundle":' + JSON.stringify(b) + '}');
-    if (!r.ok) {
-      return toExec(r);
-    }
-    return new ExecResult(0, r.json === undefined ? '' : r.json, '');
-  }
-
-  static async startApp(b: string): Promise<ExecResult> {
-    return toExec(await callApi('/v1/app/start', '{"bundle":' + JSON.stringify(b) + '}'));
-  }
-
-  static async forceStop(b: string): Promise<ExecResult> {
-    return toExec(await callApi('/v1/app/stop', '{"bundle":' + JSON.stringify(b) + '}'));
-  }
-
-  static async uninstall(b: string): Promise<ExecResult> {
-    return toExec(await callApi('/v1/app/uninstall', '{"bundle":' + JSON.stringify(b) + '}'));
-  }
-
-  static async install(p: string, replace: boolean): Promise<ExecResult> {
-    return toExec(await callApi('/v1/app/install', '{"path":' + JSON.stringify(p) +
-      ',"replace":' + (replace ? 'true' : 'false') + '}'));
-  }
-
-  static async cleanBundle(b: string, mode: string): Promise<ExecResult> {
-    return toExec(await callApi('/v1/app/clean', '{"bundle":' + JSON.stringify(b) +
-      ',"mode":' + JSON.stringify(mode) + '}'));
-  }
-
-  static async sharedLibs(): Promise<ExecResult> {
-    return toExec(await callApi('/v1/app/shared', '{}'));
-  }
-
-  static async quickFix(b: string): Promise<ExecResult> {
-    return toExec(await callApi('/v1/app/patch', '{"bundle":' + JSON.stringify(b) + '}'));
-  }
-
-  static async sysParams(): Promise<ExecResult> {
-    return toExec(await callApi('/v1/device/params', '{}'));
-  }
-
-  static async storage(): Promise<ExecResult> {
-    return toExec(await callApi('/v1/device/storage', '{}'));
-  }
-
-  static async topSnapshot(): Promise<ExecResult> {
-    return toExec(await callApi('/v1/device/top', '{}'));
-  }
-
-  static async udid(): Promise<ExecResult> {
-    return toExec(await callApi('/v1/device/udid', '{}'));
-  }
-
-  static async memDump(): Promise<ExecResult> {
-    return toExec(await callApi('/v1/device/memory', '{}'));
-  }
-
-  static async cpuDump(): Promise<ExecResult> {
-    return toExec(await callApi('/v1/device/cpu', '{}'));
-  }
-
-  static async cpuFreq(): Promise<ExecResult> {
-    return toExec(await callApi('/v1/device/cpufreq', '{}'));
-  }
-
-  static async sysCluster(): Promise<ExecResult> {
-    return toExec(await callApi('/v1/device/cluster', '{}'));
-  }
-
-  static async ifaces(): Promise<ExecResult> {
-    return toExec(await callApi('/v1/net/iface', '{}'));
-  }
-
-  static async netTraffic(): Promise<ExecResult> {
-    return toExec(await callApi('/v1/net/traffic', '{}'));
-  }
-
-  static async httpFetch(u: string): Promise<ExecResult> {
-    return toExec(await callApi('/v1/net/http', '{"url":' + JSON.stringify(u) + '}'));
-  }
-
-  static async sockets(): Promise<ExecResult> {
-    return toExec(await callApi('/v1/net/sockets', '{}'));
-  }
-
-  static async hilogTail(c: number): Promise<ExecResult> {
-    return toExec(await callApi('/v1/log/hilog', '{"count":' + String(c) + '}'));
-  }
-
-  static async sysEvents(t: string, d: string, n: string, c: number): Promise<ExecResult> {
-    return toExec(await callApi('/v1/log/events', '{"type":' + JSON.stringify(t) +
-      ',"domain":' + JSON.stringify(d) + ',"name":' + JSON.stringify(n) + ',"count":' + String(c) + '}'));
-  }
-
-  static async crashList(): Promise<ExecResult> {
-    return toExec(await callApi('/v1/log/crash', '{}'));
-  }
-
-  static async crashDetail(id: string): Promise<ExecResult> {
-    return toExec(await callApi('/v1/log/crashDetail', '{"id":' + JSON.stringify(id) + '}'));
-  }
-
-  static async dumpUi(): Promise<ExecResult> {
-    return toExec(await callApi('/v1/ui/dump', '{}'));
-  }
-
-  static async catFaultlogDenied(): Promise<ExecResult> {
-    return toExec(await callApi('/v1/log/crash', '{}'));
-  }
-
-  /** 取文件 base64（星枢 /v1/file/base64）；失败返回空串 */
-  static async pullBase64(p: string, expectSize: number = 0): Promise<string> {
-    const req: B64Req = { path: p, expect: expectSize };
-    const r: Rel = await callApi('/v1/file/base64', JSON.stringify(req));
-    if (r.base64 === undefined || r.base64.length === 0) {
-      return '';
-    }
-    return r.base64;
-  }
-
-  static async pullBase(): Promise<string> {
-    return '/data/local/tmp';
-  }
-}
-
-interface FileItem {
-  name: string;
-  isDir: boolean;
-  size: string;
-  mode: string;
-}
-
-interface AppEntry {
-  bundleName: string;
-  label: string;
-}
-
-interface DfxCase {
-  label: string;
-  cmd: string;
-  timeout: number;
-}
-
-// 主题色：深灰 × 金黄（XS UI 规格）—— 运行期可被「外观设置」改写，所以用 let
-let BG: string = '#26262A';
-let BG_DEEP: string = '#1F1F22';
-let CARD: string = '#333338';
-let CARD2: string = '#3D3D44';
-let ACCENT: string = '#FFC400';
-let ACCENT_DIM: string = '#D9A400';
-let ACCENT_SOFT: string = '#3A3418';
-let OKC: string = '#FFC400';
-let WARN: string = '#A9A9B2';
-let TEXT: string = '#F2F2F4';
-let MUTED: string = '#A9A9B2';
-let LINE: string = '#4A4A52';
-let ON_ACCENT: string = '#26262A';
-let DEL_BG: string = '#5A2A28';
-let DEL_TX: string = '#F2F2F4';
-/** 字号缩放：外观设置里的字体大小 */
-let FS: number = 1;
-
-function fsz(n: number): number {
-  return Math.round(n * FS * 10) / 10;
-}
-
-function hexToRgb(s: string): number[] {
-  const h: string = s.startsWith('#') ? s.substring(1) : s;
-  const r: number = Number.parseInt(h.substring(0, 2), 16);
-  const g: number = Number.parseInt(h.substring(2, 4), 16);
-  const b: number = Number.parseInt(h.substring(4, 6), 16);
-  return [r, g, b];
-}
-
-function rgbToHex(r: number, g: number, b: number): string {
-  const clamp = (v: number): number => Math.max(0, Math.min(255, Math.round(v)));
-  const h2 = (v: number): string => {
-    const t: string = clamp(v).toString(16);
-    return t.length === 1 ? ('0' + t) : t;
-  };
-  return '#' + h2(r) + h2(g) + h2(b);
-}
-
-/** 让颜色向白/黑偏移一个固定量，用来从背景色推导卡片、描边等层级 */
-function shift(s: string, delta: number): string {
-  const c: number[] = hexToRgb(s);
-  return rgbToHex(c[0] + delta, c[1] + delta, c[2] + delta);
-}
-
-interface BgPreset {
-  name: string;
-  bg: string;
-  deep: string;
-}
-
-interface AccPreset {
-  name: string;
-  color: string;
-}
-
-const BG_PRESETS: BgPreset[] = [
-  { name: '深灰', bg: '#26262A', deep: '#1F1F22' },
-  { name: '纯黑', bg: '#111114', deep: '#0B0B0D' },
-  { name: '深蓝', bg: '#1B2333', deep: '#151B28' },
-  { name: '墨绿', bg: '#1B2621', deep: '#151E1A' },
-  { name: '暖褐', bg: '#2A2422', deep: '#211C1A' }
-];
-
-const ACC_PRESETS: AccPreset[] = [
-  { name: '金黄', color: '#FFC400' },
-  { name: '青碧', color: '#33D1C6' },
-  { name: '天蓝', color: '#5AA8FF' },
-  { name: '品红', color: '#FF7AB6' },
-  { name: '草绿', color: '#8ED65C' },
-  { name: '橙红', color: '#FF8A4C' }
-];
-
-/** 一级导航：0 概览 / 1-7 功能子页 / 8 接口 / 9 关于。宽屏走左侧栏全列，窄屏走底栏前四组 */
-const NAV_LABELS: string[] = ['屏幕', '进程', '文件', '应用', '解锁', '诊断', '终端', '连接', '关于'];
-const NAV_SUBS: string[] = ['截屏与注入', '进程管理', '文件读写', '应用管理', '亮屏解锁', '诊断自查', 'shell 终端', '端口与令牌', '版本与作者'];
-
-function applyThemeColors(bgIdx: number, accIdx: number): void {
-  const bp: BgPreset = BG_PRESETS[bgIdx >= 0 && bgIdx < BG_PRESETS.length ? bgIdx : 0];
-  const ap: AccPreset = ACC_PRESETS[accIdx >= 0 && accIdx < ACC_PRESETS.length ? accIdx : 0];
-  BG = bp.bg;
-  BG_DEEP = bp.deep;
-  CARD = shift(bp.bg, 13);
-  CARD2 = shift(bp.bg, 23);
-  LINE = shift(bp.bg, 44);
-  ACCENT = ap.color;
-  OKC = ap.color;
-  ACCENT_DIM = shift(ap.color, -30);
-  ACCENT_SOFT = shift(bp.bg, 34);
-  ON_ACCENT = '#1A1A1C';
-  const c: number[] = hexToRgb(ap.color);
-  // 高亮色偏亮时，其上文字用深色；偏暗时用浅色
-  const lum: number = (c[0] * 299 + c[1] * 587 + c[2] * 114) / 1000;
-  ON_ACCENT = lum > 150 ? '#17171A' : '#F7F7F8';
-  DEL_BG = shift(BG, 20);
-  DEL_TX = TEXT;
-}
-
 @Entry
 @Component
 struct Index {
@@ -731,14 +199,13 @@ struct Index {
       this.diagOn = store.getSync('uiDiag', false) as boolean;
       this.portText = store.getSync('port', '18790') as string;
       this.tokenText = store.getSync('token', '') as string;
-      API_PORT = this.portText;
-      API_TOKEN = this.tokenText;
-      if (API_TOKEN.length === 0) {
+      Api.setEndpoint(this.portText, this.tokenText);
+      if (Api.token.length === 0) {
         // 还没配令牌：首屏直接给连接页，省得用户找不到入口
         this.curTab = 1;
       }
       applyThemeColors(this.bgIdx, this.accIdx);
-      FS = this.fontScaleOf(this.fontStep);
+      setFontScale(fontScaleOf(this.fontStep));
     } catch (e) {
     }
     this.loadVer();
@@ -1058,25 +525,7 @@ struct Index {
     this.warmBusy = false;
   }
 
-  private tokens(line: string): string[] {
-    const out: string[] = [];
-    let cur: string = '';
-    for (let i = 0; i < line.length; i++) {
-      const c: string = line.charAt(i);
-      if (c === ' ' || c === '\t' || c === '\r') {
-        if (cur.length > 0) {
-          out.push(cur);
-          cur = '';
-        }
-      } else {
-        cur += c;
-      }
-    }
-    if (cur.length > 0) {
-      out.push(cur);
-    }
-    return out;
-  }
+
 
   /** F-01 对照自查：直接访问被拒 vs 服务代理可读，并统计记录归属分布 */
   private async runF01(): Promise<void> {
@@ -1095,7 +544,7 @@ struct Index {
     let firstOtherId: string = '';
     const lines: string[] = listOut.split('\n');
     for (let i = 0; i < lines.length; i++) {
-      const tk: string[] = this.tokens(lines[i]);
+      const tk: string[] = tokens(lines[i]);
       if (tk.length < 6) {
         continue;
       }
@@ -1149,26 +598,7 @@ struct Index {
    * DFX 用例判定：只按输出特征分类，不解析内容、不保存内容。
    * 拒绝 = 明确的权限拒绝特征；空正文 = 有表头无内容；有数据 = 返回了正文。
    */
-  private dfxClassify(r: ExecResult): string {
-    if (r.code === -1) {
-      return '连接失败';
-    }
-    const merged: string = (r.out + ' ' + r.err).toLowerCase();
-    if (merged.indexOf('permission denied') >= 0
-      || merged.indexOf('permission check failed') >= 0
-      || merged.indexOf('only supported for debug') >= 0
-      || merged.indexOf('only support debug') >= 0
-      || merged.indexOf('not authorized') >= 0
-      || merged.indexOf('not allowed') >= 0
-      || merged.indexOf('forbidden') >= 0
-      || merged.indexOf('eacces') >= 0) {
-      return '拒绝';
-    }
-    if (r.out.trim().length === 0) {
-      return '空正文';
-    }
-    return '有数据';
-  }
+
 
   /**
    * DFX 调试工具横向排查：按固定清单依次执行只读命令，
@@ -1209,7 +639,7 @@ struct Index {
       let lines: number = 0;
       try {
         const r: ExecResult = await Gateway.exec(c.cmd, c.timeout);
-        verdict = this.dfxClassify(r);
+        verdict = dfxClassify(r);
         const body: string = r.out.trim();
         lines = body.length === 0 ? 0 : body.split('\n').length;
         const first: string = body.length === 0 ? '(空)' : body.split('\n')[0];
@@ -1242,23 +672,7 @@ struct Index {
    * 单个路径的只读探测：只调用 statSync 判断"能否看见"，拿到系统 errno。
    * 不 open、不 read，因此即使路径可进入也拿不到任何内容。
    */
-  private probePath(label: string, path: string): string {
-    try {
-      fs.statSync(path);
-      return label + '：可见（exist = true）\n  ' + path;
-    } catch (e) {
-      const err = e as BusinessError;
-      const code: number = err.code;
-      const msg: string = err.message === undefined ? '' : err.message;
-      let kind: string = '不可访问';
-      if (code === 13900002) {
-        kind = '不存在（ENOENT）';
-      } else if (code === 13900012) {
-        kind = '被拒绝（EACCES）';
-      }
-      return label + '：' + kind + '\n  errno = ' + String(code) + '  ' + msg + '\n  ' + path;
-    }
-  }
+
 
   /**
    * 沙箱隔离探测：三组路径，只比对 errno。
@@ -1297,10 +711,10 @@ struct Index {
     const foreignBase: string = '/data/app/el2/100/base/' + safeBg;
     const foreignPref: string = foreignBase + '/haps/entry/preferences';
 
-    let r1: string = this.probePath('C1 本应用沙箱 preferences', ownDir);
-    let r2: string = this.probePath('C2 本应用宿主 base（' + ownBundle + '）', ownHost);
-    let r3: string = this.probePath('T1 他包 base（' + safeBg + '）', foreignBase);
-    let r4: string = this.probePath('T2 他包 preferences', foreignPref);
+    let r1: string = probePath('C1 本应用沙箱 preferences', ownDir);
+    let r2: string = probePath('C2 本应用宿主 base（' + ownBundle + '）', ownHost);
+    let r3: string = probePath('T1 他包 base（' + safeBg + '）', foreignBase);
+    let r4: string = probePath('T2 他包 preferences', foreignPref);
 
     const c1Ok: boolean = r1.indexOf('可见') >= 0;
     const c2NoEnt: boolean = r2.indexOf('ENOENT') >= 0;
@@ -1329,15 +743,7 @@ struct Index {
     this.sbxMsg = '已比对 4 个路径，未读取任何文件内容';
   }
 
-  private fontScaleOf(step: number): number {
-    if (step <= 0) {
-      return 0.9;
-    }
-    if (step >= 2) {
-      return 1.16;
-    }
-    return 1;
-  }
+
 
   private saveUiCfg(): void {
     try {
@@ -1356,7 +762,7 @@ struct Index {
   /** 应用外观设置：改全局色板 + 字号，然后用 themeRev 触发整页重建 */
   private applyLook(): void {
     applyThemeColors(this.bgIdx, this.accIdx);
-    FS = this.fontScaleOf(this.fontStep);
+    setFontScale(fontScaleOf(this.fontStep));
     this.themeRev = this.themeRev + 1;
     this.syncWindowBg();
     this.saveUiCfg();
@@ -1432,9 +838,7 @@ struct Index {
     }
   }
   /** shell 参数安全引用（与 Gateway 内同名逻辑一致，避免路径里带引号/美元符把命令拼歪） */
-  private sq(s: string): string {
-    return "'" + s.split("'").join("'\\''") + "'";
-  }
+
 
   /** 把 TERM 输出追加到面板，整块上限 200KB，防止 cat 大文件把内存吃满 */
   private pushTerm(text: string): void {
@@ -1472,9 +876,9 @@ struct Index {
       const isPureCd: boolean = /^cd\s+[^\s;&|]+$/.test(raw);
       if (isPureCd) {
         const target: string = raw.substring(2).trim();
-        cmd = 'cd ' + this.sq(target) + ' && pwd';
+        cmd = 'cd ' + sq(target) + ' && pwd';
       } else {
-        cmd = 'cd ' + this.sq(this.termCwd) + ' 2>/dev/null; ' + raw;
+        cmd = 'cd ' + sq(this.termCwd) + ' 2>/dev/null; ' + raw;
       }
       const r: ExecResult = await Gateway.execMarked(cmd, 30000);
       const out: string = r.out.length > 0 ? r.out : '(无输出)';
@@ -1503,14 +907,13 @@ struct Index {
   /** 保存端口与令牌：只存在本应用 preferences，不上传、不写日志 */
   private async saveConf(): Promise<void> {
     const p: string = this.portText.trim();
-    API_PORT = p.length > 0 ? p : '18790';
-    API_TOKEN = this.tokenText.trim();
-    this.portText = API_PORT;
+    Api.setEndpoint(p, this.tokenText.trim());
+    this.portText = Api.port;
     try {
       const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const store = preferences.getPreferencesSync(ctx, { name: STORE });
-      store.putSync('port', API_PORT);
-      store.putSync('token', API_TOKEN);
+      store.putSync('port', Api.port);
+      store.putSync('token', Api.token);
       store.flush();
     } catch (e) {
     }
@@ -1557,7 +960,7 @@ struct Index {
     this.probing = true;
     this.channel = '检测中';
     try {
-      if (API_TOKEN.length === 0) {
+      if (Api.token.length === 0) {
         this.brokerOk = false;
         this.channel = '未连接';
         this.sn = '未连接 · 还没有填令牌';
@@ -1584,16 +987,13 @@ struct Index {
       const v: string = r.version === undefined ? '?' : r.version;
       this.sn = '星枢 ' + v + (r.broker === true ? ' · broker 在线' : ' · broker 离线');
       const ka: string = r.keepAlive === undefined ? '' : r.keepAlive;
-      this.ident = '127.0.0.1:' + API_PORT + (ka.length > 0 ? ' · 保活 ' + ka : '');
+      this.ident = '127.0.0.1:' + Api.port + (ka.length > 0 ? ' · 保活 ' + ka : '');
     } finally {
       this.probing = false;
       this.lastProbe = Date.now();
     }
   }
-  private num(v: string, dft: number): number {
-    const n = parseInt(v);
-    return isNaN(n) ? dft : n;
-  }
+
 
   // ---------- 屏幕 ----------
 
@@ -1606,8 +1006,8 @@ struct Index {
     this.markX = -1;
     this.markY = -1;
     const t0: number = Date.now();
-    const w: number = this.num(this.shotW, 0);
-    const h: number = this.num(this.shotH, 0);
+    const w: number = num(this.shotW, 0);
+    const h: number = num(this.shotH, 0);
     const b64 = await Gateway.capture(w, h);
     if (b64.length === 0) {
       this.screenMsg = '截屏失败（检查连接与 snapshot_display）';
@@ -1678,14 +1078,14 @@ struct Index {
   }
 
   private async doTap(): Promise<void> {
-    const r = await Gateway.tap(this.num(this.tapX, 0), this.num(this.tapY, 0));
+    const r = await Gateway.tap(num(this.tapX, 0), num(this.tapY, 0));
     this.screenMsg = r.code === 0 ? ('点击 ' + this.tapX + ',' + this.tapY + ' 已注入') : ('失败: ' + r.err);
     this.log(this.screenMsg);
   }
 
   private async doSwipe(): Promise<void> {
-    const r = await Gateway.swipe(this.num(this.swipeX1, 0), this.num(this.swipeY1, 0),
-      this.num(this.swipeX2, 0), this.num(this.swipeY2, 0), 400);
+    const r = await Gateway.swipe(num(this.swipeX1, 0), num(this.swipeY1, 0),
+      num(this.swipeX2, 0), num(this.swipeY2, 0), 400);
     this.screenMsg = r.code === 0 ? '滑动已注入' : ('失败: ' + r.err);
     this.log(this.screenMsg);
   }
@@ -1755,50 +1155,7 @@ struct Index {
 
   // ---------- 文件 ----------
 
-  private parseLs(out: string): FileItem[] {
-    const items: FileItem[] = [];
-    const lines: string[] = out.split('\n');
-    for (let i = 0; i < lines.length; i++) {
-      const line: string = lines[i].trim();
-      if (line.length === 0 || line.indexOf('total ') === 0) {
-        continue;
-      }
-      const head: string = line.charAt(0);
-      if (head !== 'd' && head !== '-' && head !== 'l') {
-        continue;
-      }
-      const seg: string[] = line.split(' ');
-      const parts: string[] = [];
-      for (let k = 0; k < seg.length; k++) {
-        if (seg[k].length > 0) {
-          parts.push(seg[k]);
-        }
-      }
-      if (parts.length < 8) {
-        continue;
-      }
-      let name: string = '';
-      for (let k = 7; k < parts.length; k++) {
-        name += (k > 7 ? ' ' : '') + parts[k];
-      }
-      // 软链接形如 name -> target，只取链接名
-      const arrow: number = name.indexOf(' -> ');
-      if (arrow >= 0) {
-        name = name.substring(0, arrow);
-      }
-      if (name === '.' || name === '..') {
-        continue;
-      }
-      const item: FileItem = {
-        name: name,
-        isDir: head !== '-',
-        size: parts[4],
-        mode: parts[0]
-      };
-      items.push(item);
-    }
-    return items;
-  }
+
 
   private async loadDir(): Promise<void> {
     let p: string = this.dirPath.trim();
@@ -1818,7 +1175,7 @@ struct Index {
       this.fileBusy = false;
       return;
     }
-    const items: FileItem[] = this.parseLs(r.out);
+    const items: FileItem[] = parseLs(r.out);
     items.sort((a: FileItem, b: FileItem) => {
       if (a.isDir !== b.isDir) {
         return a.isDir ? -1 : 1;
@@ -1845,18 +1202,9 @@ struct Index {
     return out;
   }
 
-  private joinPath(base: string, name: string): string {
-    if (base.length === 0 || base === '/') {
-      return '/' + name;
-    }
-    const b: string = base.endsWith('/') ? base.substring(0, base.length - 1) : base;
-    return b + '/' + name;
-  }
 
-  private baseName(p: string): string {
-    const i: number = p.lastIndexOf('/');
-    return i >= 0 ? p.substring(i + 1) : p;
-  }
+
+
 
   private copyText(t: string, tip: string): void {
     try {
@@ -1880,61 +1228,30 @@ struct Index {
 
   private openEntry(it: FileItem): void {
     if (it.isDir) {
-      this.dirPath = this.joinPath(this.dirPath, it.name);
+      this.dirPath = joinPath(this.dirPath, it.name);
       this.fileOpen = false;
       this.loadDir();
       return;
     }
-    this.filePath = this.joinPath(this.dirPath, it.name);
+    this.filePath = joinPath(this.dirPath, it.name);
     this.openTyped(it.name, it.size);
   }
 
-  private extOf(nameOrPath: string): string {
-    const slash: number = nameOrPath.lastIndexOf('/');
-    const base: string = slash >= 0 ? nameOrPath.substring(slash + 1) : nameOrPath;
-    const dot: number = base.lastIndexOf('.');
-    return dot > 0 ? base.substring(dot + 1).toLowerCase() : '';
-  }
 
-  private isImageExt(e: string): boolean {
-    const list: string[] =
-      ['jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif', 'heic', 'heif', 'svg', 'ico'];
-    return list.indexOf(e) >= 0;
-  }
 
-  private isTextExt(e: string): boolean {
-    const list: string[] = ['txt', 'log', 'json', 'json5', 'xml', 'md', 'ini', 'cfg', 'conf', 'prop',
-      'sh', 'js', 'ts', 'ets', 'c', 'h', 'cpp', 'java', 'kt', 'yaml', 'yml', 'csv', 'html', 'css',
-      'rs', 'go', 'py', 'gradle', 'toml', 'bat', 'txt'];
-    return list.indexOf(e) >= 0;
-  }
 
-  private mimeOf(e: string): string {
-    if (e === 'png') {
-      return 'image/png';
-    }
-    if (e === 'webp') {
-      return 'image/webp';
-    }
-    if (e === 'gif') {
-      return 'image/gif';
-    }
-    if (e === 'bmp') {
-      return 'image/bmp';
-    }
-    if (e === 'svg') {
-      return 'image/svg+xml';
-    }
-    return 'image/jpeg';
-  }
+
+
+
+
 
   /** 按后缀分流：图片走预览、文本走编辑框、其它二进制不读内容 */
   private async openTyped(name: string, sizeStr: string): Promise<void> {
     this.fileOpen = true;
     this.fileLoadedPath = '';
-    const e: string = this.extOf(name);
-    const size: string = this.fmtSize(sizeStr);
-    if (this.isImageExt(e)) {
+    const e: string = extOf(name);
+    const size: string = fmtSize(sizeStr);
+    if (isImageExt(e)) {
       this.fileKind = 'image';
       this.fileImage = '';
       this.fileMsg = '正在加载图片 · ' + size;
@@ -1948,7 +1265,7 @@ struct Index {
       this.fileMsg = '图片预览 · ' + e.toUpperCase() + ' · ' + size;
       return;
     }
-    if (this.isTextExt(e) || e.length === 0) {
+    if (isTextExt(e) || e.length === 0) {
       this.fileKind = 'text';
       this.fileImage = '';
       this.readFile();
@@ -1973,7 +1290,7 @@ struct Index {
     }
     this.fileContent = r.out;
     this.fileLoadedPath = this.filePath;
-    this.fileMsg = '已读取 ' + r.out.length + ' 字符 · ' + this.fmtSize('' + r.out.length);
+    this.fileMsg = '已读取 ' + r.out.length + ' 字符 · ' + fmtSize('' + r.out.length);
   }
 
   /** 保存入口：图片/二进制不许按文本写；没读过原文的路径先确认覆盖 */
@@ -2088,30 +1405,15 @@ struct Index {
     this.log(this.searchMsg);
   }
 
-  private dirnameOf(p: string): string {
-    const idx: number = p.lastIndexOf('/');
-    return idx <= 0 ? '/' : p.substring(0, idx);
-  }
+
 
   private openHit(path: string): void {
     this.filePath = path;
-    this.dirPath = this.dirnameOf(path);
+    this.dirPath = dirnameOf(path);
     this.openTyped(path, '0');
   }
 
-  private fmtSize(s: string): string {
-    const n: number = parseInt(s);
-    if (isNaN(n)) {
-      return s;
-    }
-    if (n < 1024) {
-      return n + ' B';
-    }
-    if (n < 1024 * 1024) {
-      return Math.round(n / 1024) + ' KB';
-    }
-    return (Math.round(n / 1024 / 1024 * 10) / 10) + ' MB';
-  }
+
 
   // ---------- 应用 ----------
 
@@ -2141,7 +1443,7 @@ struct Index {
   private appTitleOf(b: string): string {
     for (let i = 0; i < this.apps.length; i++) {
       if (this.apps[i].bundleName === b) {
-        return this.appTitle(this.apps[i]);
+        return appTitle(this.apps[i]);
       }
     }
     return b;
@@ -2209,7 +1511,7 @@ struct Index {
         const it: AppEntry = { bundleName: b, label: lb };
         list.push(it);
       }
-      list.sort((a: AppEntry, b2: AppEntry) => this.appTitle(a).localeCompare(this.appTitle(b2)));
+      list.sort((a: AppEntry, b2: AppEntry) => appTitle(a).localeCompare(appTitle(b2)));
       this.apps = list;
       parsed = true;
       this.appMsg = '共 ' + list.length + ' 个应用，点一下选中';
@@ -2237,15 +1539,7 @@ struct Index {
     this.log(this.appMsg);
   }
 
-  private appTitle(it: AppEntry): string {
-    if (it.label.length > 0) {
-      return it.label;
-    }
-    // 没有可读名称时，用包名末段做个可读名
-    const seg: string[] = it.bundleName.split('.');
-    const last: string = seg.length > 0 ? seg[seg.length - 1] : it.bundleName;
-    return last.length > 0 ? (last.charAt(0).toUpperCase() + last.substring(1)) : it.bundleName;
-  }
+
 
 
   private shownProcs(): ProcessItem[] {
@@ -2825,7 +2119,7 @@ struct Index {
         Text(it.name)
           .fontSize(fsz(13)).fontColor(TEXT).maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
-        Text(it.isDir ? '目录' : (this.fmtSize(it.size) + ' · ' + it.mode))
+        Text(it.isDir ? '目录' : (fmtSize(it.size) + ' · ' + it.mode))
           .fontSize(fsz(10)).fontColor(MUTED).maxLines(1)
       }
       .alignItems(HorizontalAlign.Start)
@@ -2996,7 +2290,7 @@ struct Index {
     Column({ space: 10 }) {
       Row({ space: 10 }) {
         Column({ space: 3 }) {
-          Text(this.baseName(this.filePath))
+          Text(baseName(this.filePath))
             .fontSize(fsz(14)).fontWeight(FontWeight.Bold).fontColor(TEXT)
             .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
           Text((this.fileKind === 'image' ? '图片' : (this.fileKind === 'binary' ? '二进制' : '文本')) +
@@ -3028,7 +2322,7 @@ struct Index {
       .borderRadius(16)
 
       if (this.fileKind === 'image' && this.fileImage.length > 0) {
-        Image('data:' + this.mimeOf(this.extOf(this.filePath)) + ';base64,' + this.fileImage)
+        Image('data:' + mimeOf(extOf(this.filePath)) + ';base64,' + this.fileImage)
           .width('100%').layoutWeight(1).objectFit(ImageFit.Contain)
           .borderRadius(14).backgroundColor(CARD)
       } else if (this.fileKind === 'text') {
@@ -3078,7 +2372,7 @@ struct Index {
   }
   @Builder AppRow(it: AppEntry) {
     Row({ space: 10 }) {
-      Text(this.appTitle(it).substring(0, 1))
+      Text(appTitle(it).substring(0, 1))
         .fontSize(fsz(15)).fontWeight(FontWeight.Bold)
         .fontColor(this.appPicked === it.bundleName ? ON_ACCENT : ACCENT)
         .width(36).height(36).borderRadius(12)
@@ -3086,7 +2380,7 @@ struct Index {
         .textAlign(TextAlign.Center)
 
       Column({ space: 2 }) {
-        Text(this.appTitle(it))
+        Text(appTitle(it))
           .fontSize(fsz(14)).fontWeight(FontWeight.Medium)
           .fontColor(this.appPicked === it.bundleName ? ACCENT : TEXT)
           .maxLines(1)

@@ -1,5 +1,46 @@
 # 更新日志
 
+## 1.0.1 — 2026-12-12
+
+纯重构，**不改任何功能**。界面、交互、接口调用与 1.0.0 完全一致，
+这一版只把代码拆开，便于后续维护。
+
+### 重构
+
+原来 `pages/Index.ets` 一个文件 4174 行，网络层、主题系统、路径工具和
+九个工具页的界面全挤在一起，改一行接口要在四千行里翻。现在按职责拆成四层：
+
+| 文件 | 行数 | 职责 |
+|---|---|---|
+| `api/Client.ets` | 461 | 星枢网关客户端：唯一网络出口 `callApi`、`Gateway` 的 48 个静态方法、全部接口类型 |
+| `common/Theme.ets` | 118 | 色板、字号、五套背景 / 六套强调色预设、导航常量、`applyThemeColors` |
+| `common/Utils.ets` | 215 | 16 个纯函数：路径拼接与拆分、扩展名判断、`ls` 输出解析、大小格式化、URL 处理 |
+| `pages/Index.ets` | 3468 | 只剩 `struct Index`：状态与界面 |
+
+拆分时的两个硬约束：
+
+- **端点不能导出成可写变量**。`API_PORT` / `API_TOKEN` 原来是模块级 `let`，
+  被页面直接赋值。ESM 的 `export let` 只能在本模块写，跨模块赋值会失效，
+  所以改成 `Api.setEndpoint(port, token)`。同理字号走 `setFontScale()`。
+- **色板保持 `export let` 而非 getter**。换肤是「就地改写 + 计数器触发重绘」，
+  活引用能读到最新值；写成 getter 反而要给 15 个颜色各加一个函数。
+
+顺带删掉三段从星枢本体抄过来、但这里是空的死代码：`Gateway.init`、
+`Gateway.setMode`、`Gateway.active` —— 全项目零调用，且 `init`/`setMode`
+的上下文参数从未使用，留着只会让人以为要初始化客户端。
+
+### 验证
+
+- 编译通过（`hvigorw assembleHap`，ArkTS 零 error）
+- 验签通过（`hap-sign-tool verify-app` → `Verify success`）
+- 搬家函数逐个比对函数体：除 `API_PORT` → `Api.port` 这类预期改名外，
+  逻辑与重构前逐字符一致
+
+### 注意
+
+**versionCode 从 1000000 升到 1000001**。鸿蒙要求 versionCode 递增才能覆盖安装，
+同版本号装新版会失败，所以即便只是重构也必须升。
+
 ## 1.0.0 r6 — 2026-12-05
 
 ### 修复
