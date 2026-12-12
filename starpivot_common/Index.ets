@@ -11,6 +11,8 @@
 export { ApiServer } from './src/main/ets/common/ApiServer';
 // [SP-FIX-NOTIFY] 待授权提醒（通知栏）
 export { Notifier } from './src/main/ets/common/Notifier';
+// [SP-FORM] 卡片刷新（跨进程）
+export { FormRefresh } from './src/main/ets/common/FormRefresh';
 export { ExecResult, HealthInfo, ProcessItem, Broker } from './src/main/ets/common/Broker';
 export { Gateway } from './src/main/ets/common/Gateway';
 export { LocalHdc } from './src/main/ets/common/LocalHdc';

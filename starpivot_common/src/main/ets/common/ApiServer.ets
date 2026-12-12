@@ -9,6 +9,7 @@ import { Gateway } from './Gateway';
 import { isStrongToken, TOKEN_WEAK_MSG } from './BackgroundSpec';
 // [SP-AUTH] 调用授权：令牌回答「知道口令吗」，授权回答「你是谁、能干什么」
 import { Notifier } from './Notifier';
+import { FormRefresh } from './FormRefresh';
 import { AuthStore, AuditItem, Grant, JudgeResult, PendingReq, CapMeta, capOfPath, capMeta,
   callerKey, callerLabel, allCaps, classifiedCount } from './AuthGrants';
 
@@ -663,6 +664,12 @@ export class ApiServer {
     if (this.ctx !== null) {
       Notifier.pendingApproval(this.ctx, req.id, capLabel, name, path).catch(() => {
         // 通知失败不影响 403 的返回
+      });
+      // 桌面卡片同步推一次：通知是「响一下」，卡片是「一直挂在那儿」。
+      // 卡片进程和网关不是同一个进程，靠 FormRefresh 里那份 formId 清单对接。
+      const pend: number = store.listPending().length;
+      FormRefresh.push(this.ctx, pend, capLabel, name).catch(() => {
+        // 卡片刷不刷新不影响授权判定
       });
     }
     return '{"ok":false,"code":403,"stage":"auth","error":'

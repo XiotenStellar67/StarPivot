@@ -1,0 +1,22 @@
+{
+  "forms": [
+    {
+      "name": "authWidget",
+      "displayName": "$string:form_auth_title",
+      "description": "$string:form_auth_desc",
+      "src": "./ets/form/pages/AuthWidget.ets",
+      "uiSyntax": "arkts",
+      "window": {
+        "designWidth": 720,
+        "autoDesignWidth": true
+      },
+      "colorMode": "auto",
+      "isDefault": true,
+      "updateEnabled": true,
+      "scheduledUpdateTime": "10:30",
+      "updateDuration": 1,
+      "defaultDimension": "2*2",
+      "supportDimensions": ["2*2", "2*4", "4*4"]
+    }
+  ]
+}

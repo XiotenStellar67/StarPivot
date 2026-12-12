@@ -353,6 +353,26 @@ export class AuthStore {
   }
 
   /**
+   * [SP-FORM] 只读初始化，供卡片进程使用。
+   *
+   * FormExtensionAbility 的 onAddForm / onFormUpdate 必须同步返回数据，但 init()
+   * 里有一次 await preferences.getPreferences（那只是为了迁就旧格式）。而 pending
+   * 本来就只存在共享文件里，卡片要的也正是它 —— 所以跳过 preferences，直接认文件。
+   */
+  initRead(ctx: common.Context): void {
+    if (this.loaded) {
+      return;
+    }
+    try {
+      this.sharedPath = ctx.getApplicationContext().filesDir + '/auth-shared.json';
+    } catch (e) {
+      this.sharedPath = '';
+    }
+    this.loaded = true;
+    this.syncFromDisk();
+  }
+
+  /**
    * 从共享文件重新载入（跨进程同步的核心）。
    *
    * 每次「读」操作前调用：文件没变就一句话返回，变了就整体替换内存状态。

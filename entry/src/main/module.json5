@@ -58,6 +58,24 @@
           }
         ]
       }
+    ],
+    // [SP-FORM] 授权卡片：待授权请求放到桌面上，划掉应用窗口它也不会消失。
+    // 悬浮窗要 SYSTEM_FLOAT_WINDOW（系统级，第三方拿不到），卡片是合法替代。
+    "extensionAbilities": [
+      {
+        "name": "EntryFormAbility",
+        "srcEntry": "./ets/form/EntryFormAbility.ets",
+        "label": "$string:form_auth_title",
+        "description": "$string:form_auth_desc",
+        "type": "form",
+        "exported": true,
+        "metadata": [
+          {
+            "name": "ohos.extension.form",
+            "resource": "$profile:form_config"
+          }
+        ]
+      }
     ]
   }
 }

@@ -15,6 +15,14 @@
     {
       "name": "reason_location",
       "value": "用于申请系统长时任务，避免后台被清理；不采集、不保存、不上传位置信息"
+    },
+    {
+      "name": "form_auth_title",
+      "value": "星枢授权"
+    },
+    {
+      "name": "form_auth_desc",
+      "value": "显示待授权请求数量"
     }
   ]
 }
