@@ -21,6 +21,7 @@ struct AuthWidget {
   @LocalStorageProp('pendingCount') pendingCount: number = 0;
   @LocalStorageProp('topCap') topCap: string = '';
   @LocalStorageProp('topCaller') topCaller: string = '';
+  @LocalStorageProp('topReqId') topReqId: string = '';
 
   build() {
     Column() {
@@ -86,7 +87,9 @@ struct AuthWidget {
         action: 'router',
         abilityName: 'EntryAbility',
         params: {
+          // 带上具体请求 id：主应用收到后直接定位这一条，不用猜
           fromCard: 'auth',
+          requestId: this.topReqId,
           pendingCount: this.pendingCount
         }
       });

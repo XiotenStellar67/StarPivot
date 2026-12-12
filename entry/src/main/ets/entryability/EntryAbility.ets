@@ -16,12 +16,45 @@ export default class EntryAbility extends UIAbility {
     }).catch(() => {
       // 权限申请失败按「没有提醒」处理
     });
+    // [SP-FORM] 冷启动也要认卡片参数。用户常常是「应用被划掉 → 点卡片」，
+    // 这条路走的是 onCreate，不是 onNewWant —— 只处理后者等于没修。
+    this.takeCardWant(want);
+  }
+
+  /** 把卡片带来的 requestId 递给页面（冷启动与热启动共用） */
+  private takeCardWant(want: Want): void {
+    try {
+      const from: string = want.parameters === undefined ? '' : String(want.parameters['fromCard']);
+      if (from !== 'auth') {
+        return;
+      }
+      const rid: string = want.parameters === undefined ? '' : String(want.parameters['requestId']);
+      AppStorage.setOrCreate<string>('cardAuthReqId', rid);
+      AppStorage.setOrCreate<number>('cardAuthAt', Date.now());
+    } catch (e) {
+      // 参数异常不该影响 ability 正常启动
+    }
   }
 
   onSaveState(state: AbilityConstant.StateType, wantParams: Record<string, Object>): AbilityConstant.OnSaveResult {
     // 应用恢复时允许保存页面栈与临时数据；星枢的连接配置都在 preferences 里，这里只放行
     return AbilityConstant.OnSaveResult.ALL_AGREE;
   }
+  /**
+   * [SP-FORM] 卡片点进来会走这里。
+   *
+   * launchType 是 singleton，所以 startAbility 不会重建实例，只会回调 onNewWant。
+   * 卡片把 requestId 带过来，这里通过 AppStorage 递给页面 —— 页面据此直接弹出
+   * 那一条，而不是等轮询按「队列第一条」猜。
+   */
+  onNewWant(want: Want, launchParam: AbilityConstant.LaunchParam): void {
+    try {
+      this.takeCardWant(want);
+    } catch (e) {
+      // 参数异常不该影响 ability 正常切前台
+    }
+  }
+
   onDestroy(): void {
     hilog.info(0x0000, 'testTag', '%{public}s', 'Ability onDestroy');
   }

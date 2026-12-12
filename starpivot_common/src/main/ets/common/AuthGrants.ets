@@ -321,7 +321,17 @@ export class AuthStore {
   private lastRaw: string = '';
 
   /** 未授权请求等待用户拍板的窗口（毫秒） */
-  static readonly PENDING_TTL_MS: number = 60000;
+  /**
+   * 待授权窗口时长。
+   *
+   * 原来是 60 秒 —— 真机上这是个灾难：用户得先看到通知或卡片、解锁、点进来、
+   * 找到弹窗、选 TTL、再点同意，60 秒根本走不完。表现就是「点卡片进去弹窗没了，
+   * 之后新的也进不来」（新的也在 60 秒后自尽）。
+   *
+   * 10 分钟：够用户从任何状态切回来处理，又不至于让一条陈旧请求无限期挂着
+   * 占住队列首位。超时仍会落一条 expire 审计，可追溯。
+   */
+  static readonly PENDING_TTL_MS: number = 600000;
 
   async init(ctx: common.Context): Promise<void> {
     if (this.loaded) {

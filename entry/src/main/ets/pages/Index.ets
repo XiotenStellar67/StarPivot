@@ -548,8 +548,45 @@ struct Index {
     // [SP-FIX-AUTH-GLOBAL] 授权队列从进前台就盯：外部调用随时可能来，
     // 不能等用户切到授权页才开工。
     this.startAuthPoll();
+    // [SP-FORM] 从卡片点进来：优先弹出卡片上那一条，而不是队列第一条。
+    // 冷启动时 onCreate 已经把 requestId 写进 AppStorage，这里取出来用。
+    this.focusCardRequest();
     this.refreshBackground();
     this.reconcileKeepOnShow();
+  }
+
+  /**
+   * [SP-FORM] 定位卡片/通知带来的那条待授权。
+   *
+   * 不做「按 id 精确匹配」的强绑定：那条可能已被处理或已过期，此时退回
+   * refreshAuth 的默认行为（弹队列第一条）。重点是别让用户点进来面对空白。
+   */
+  private focusCardRequest(): void {
+    let rid: string = '';
+    try {
+      rid = AppStorage.get<string>('cardAuthReqId') ?? '';
+    } catch (e) {
+      rid = '';
+    }
+    if (rid.length === 0) {
+      return;
+    }
+    try {
+      const store: AuthStore = AuthStore.get();
+      const list: PendingReq[] = store.listPending();
+      for (let i = 0; i < list.length; i++) {
+        if (list[i].id === rid) {
+          this.authAsk = list[i];
+          this.authTtlIdx = 1;
+          this.authMsg = '';
+          break;
+        }
+      }
+    } catch (e) {
+      // 读不到就让 refreshAuth 走默认
+    }
+    // 消费掉，避免每次回前台都强制弹同一条
+    AppStorage.setOrCreate<string>('cardAuthReqId', '');
   }
 
   private async reconcileKeepOnShow(): Promise<void> {

@@ -20,6 +20,7 @@ export default class EntryFormAbility extends FormExtensionAbility {
     let count: number = 0;
     let capLabel: string = '';
     let caller: string = '';
+    let reqId: string = '';
     try {
       const store: AuthStore = AuthStore.get();
       // 同步只读：Form 回调不能 await（见 AuthStore.initRead 注释）
@@ -31,6 +32,7 @@ export default class EntryFormAbility extends FormExtensionAbility {
         const m: CapMeta | null = capMeta(first.cap);
         capLabel = m === null ? first.cap : m.label;
         caller = first.callerName.length > 0 ? first.callerName : first.caller;
+        reqId = first.id;
       }
     } catch (e) {
       // 卡片取数失败就显示「无待授权」，不该把卡片搞崩
@@ -39,7 +41,8 @@ export default class EntryFormAbility extends FormExtensionAbility {
     return formBindingData.createFormBindingData({
       pendingCount: count,
       topCap: capLabel,
-      topCaller: caller
+      topCaller: caller,
+      topReqId: reqId
     });
   }
 
