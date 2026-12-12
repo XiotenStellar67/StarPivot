@@ -2,7 +2,7 @@ import { abilityDelegatorRegistry, TestRunner } from '@kit.TestKit';
 import { Hypium } from '@ohos/hypium';
 import testsuite from '../test/List.test';
 import { run as runWorker, succeeded } from '../worker/HeadlessWorker';
-import { BackgroundStatus } from '../../../main/ets/common/BackgroundSpec';
+import { BackgroundStatus } from 'starpivot_common';
 
 /**
  * 后台会话的入口（entry_test 模块的测试运行器）。

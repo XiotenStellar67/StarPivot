@@ -1,0 +1,13 @@
+{
+  "module": {
+    "name": "starpivot_common",
+    // 静态 HAR 库：没有 UIAbility、没有权限、没有资源入口，
+    // 只是给 entry / entry_worker 共用的代码包。
+    "type": "har",
+    "deviceTypes": [
+      "phone",
+      "tablet",
+      "2in1"
+    ]
+  }
+}

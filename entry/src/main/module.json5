@@ -21,29 +21,10 @@
       // 1.2.2 起：后台保活走系统长时任务，这是长时任务的必备权限（normal 级，系统直接授予）
       {
         "name": "ohos.permission.KEEP_BACKGROUND_RUNNING"
-      },
-      // 定位只用于申请 location 类型长时任务，坐标不保存、不上传、不写日志。
-      // 平板无法使用 taskKeeping，需要这一个才能稳定拿到长时任务。
-      {
-        "name": "ohos.permission.APPROXIMATELY_LOCATION",
-        "reason": "$string:reason_location",
-        "usedScene": {
-          "abilities": [
-            "EntryAbility"
-          ],
-          "when": "inuse"
-        }
-      },
-      {
-        "name": "ohos.permission.LOCATION",
-        "reason": "$string:reason_location",
-        "usedScene": {
-          "abilities": [
-            "EntryAbility"
-          ],
-          "when": "inuse"
-        }
       }
+      // [ACL-FIX] 移除 APPROXIMATELY_LOCATION / LOCATION。
+      // 1.2.7.17 起 KeepAlive 已不再使用 location 长时任务，代码里也不读位置。
+      // 保留会让 AGC 强制要求填写「权限使用理由」，而该区块在部分情况下渲染异常，导致无法提交。
     ],
     "abilities": [
       {
@@ -55,11 +36,16 @@
         "startWindowIcon": "$media:appicon_pivot",
         "startWindowBackground": "$color:start_window_background",
         "exported": true,
-        // 长时任务类型：taskKeeping（PC/2in1）→ location（平板/手机，需授权）→ dataTransfer（兜底）
+        // [ACL-FIX] 移除 location：KeepAlive 已不使用该长时任务类型，
+        // 保留会让 AGC 判定为需要位置权限说明。
+        //
+        // [SP-FIX-BGMODE] 优先使用 dataTransfer（配套 KeepAlive 定时 refresh）；
+        // 实测 multiDeviceConnection 在无真实分布式会话时，切后台 ~21s 会被系统
+        // MaliciousContinuousTaskActivityCheck 撤回并冻结进程，因此降为备选。
         "backgroundModes": [
-          "taskKeeping",
-          "location",
-          "dataTransfer"
+          "dataTransfer",
+          "multiDeviceConnection",
+          "taskKeeping"
         ],
         "skills": [
           {

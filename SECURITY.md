@@ -8,8 +8,8 @@ StarPivot 的全部能力都建立在设备侧 `hdcd` 的 shell 通道上，执�
 - **不具备** 绕过应用签名校验、修改系统分区、注入其它进程的能力；
 - 访问其它应用私有目录会得到 `EACCES` / `ENOENT`（挂载命名空间隔离），这一点在「诊断」页有对照探测。
 
-本地 HTTP 网关只监听 `127.0.0.1`，除 `/v1/ping` 外全部要求 `X-StarPivot-Token`。
-但**令牌一旦泄露，拿到它的本机应用即可调用全部已开启的能力**，因此网关与令牌按高敏感服务对待。
+默认只监听 `127.0.0.1`。用户可在接口页开启「允许局域网/容器访问」切换到 `0.0.0.0`，此时同网段设备可探测端口，但除 `/v1/ping` 外仍要求 `X-StarPivot-Token`。
+但**令牌一旦泄露，拿到它的本机应用或同网段设备即可调用全部已开启的能力**，因此网关与令牌按高敏感服务对待。
 
 ## 默认收紧项
 
@@ -20,16 +20,15 @@ StarPivot 的全部能力都建立在设备侧 `hdcd` 的 shell 通道上，执�
 | 剪切板 | 只写不读，不申请 `READ_PASTEBOARD` |
 | 相册写入 | 走安全控件 `SaveButton` 临时授权，不申请 `WRITE_IMAGEVIDEO` |
 
-## 权限与隐私（1.2.2 起）
+## 权限与隐私（1.2.2 起；1.2.7.17 起已移除定位保活）
 
-权限清单共四条：`INTERNET`、`KEEP_BACKGROUND_RUNNING`、`APPROXIMATELY_LOCATION`、`LOCATION`。
-后三条只为「后台保活」服务，没有一处用于读取用户位置、通讯录、相册或文件。
+`module.json5` 声明了四条权限：`INTERNET`、`KEEP_BACKGROUND_RUNNING`、`APPROXIMATELY_LOCATION`、`LOCATION`。
+后两条为 1.2.2 时期保活保留的历史声明，没有一处用于读取用户位置、通讯录、相册或文件：
 
-- 定位订阅的精度为 `LOW_POWER`、间隔 60 秒，**回调体内只有一句计数自增**，
-  不读取坐标对象、不落盘、不上传、不写日志；
-- 定位 API 全部出现在 `entry/src/main/ets/common/KeepAlive.ets` 一个文件里，可逐行审计；
-- 用户拒绝定位授权不影响任何其它功能，保活会自动降级到 `dataTransfer`；
-- 保活开关交给用户，默认关闭；关闭时立即 `stopBackgroundRunning` 并解除定位订阅。
+- 自 1.2.7.17 起，`entry/src/main/ets/common/KeepAlive.ets` 已从 `MODES` 中移除 `location`（实测 `startBackgroundRunning(ctx, ['location'], ...)` 会挂起等待授权弹窗，且不该为保活申请定位权限），当前长时任务仅依次尝试 `multiDeviceConnection` → `dataTransfer` → `taskKeeping`；
+- 运行时**不再弹窗申请定位授权**，也不再调用 `startLocWatch()` 订阅定位事件；
+- `KeepAlive.ets` 中保留的 `startLocWatch()` / `stopLocWatch()` 历史方法仅作空置代码存在（`locOn` 恒为 `false`），回调体内亦无坐标读取、落盘、上传或日志写入；
+- 保活开关交给用户，默认关闭；关闭时立即 `stopBackgroundRunning`。
 
 ## 报告问题
 

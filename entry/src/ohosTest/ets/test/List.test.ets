@@ -1,5 +1,5 @@
 import { describe, expect, it } from '@ohos/hypium';
-import { removeQuietly, writeTextAtomic, BackgroundStatus, isOnline, ONLINE_WINDOW_MS } from '../../../main/ets/common/BackgroundSpec';
+import { removeQuietly, writeTextAtomic, BackgroundStatus, isOnline, ONLINE_WINDOW_MS } from 'starpivot_common';
 
 /**
  * 工作模块自带的单元测试。

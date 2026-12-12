@@ -7,14 +7,15 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 /**
  * 后台保活：向系统申请「长时任务」（Continuous Task）。
  *
- * 依次尝试三种类型，谁先成功就用谁：
- *  1. taskKeeping   —— 计算类保活。PC / 2in1 原生可用；平板、手机属受限类型，
- *                      需要 ACL 权限 KEEP_BACKGROUND_RUNNING_SYSTEM，普通应用拿不到，会失败。
- *  2. location      —— 定位类。需要用户在弹窗里授权定位（模糊或精确），
- *                      授权后平板也能稳定拿到长时任务。星枢本身不用定位，
- *                      只订阅定位事件维持任务，坐标不保存、不上传、不写日志。
- *  3. dataTransfer  —— 数据传输类。不需要额外授权，但系统要求持续有进展，
- *                      超过 10 分钟无更新会被撤销，所以每 4 分钟刷新一次。
+ * 当前实际按 MODES 顺序依次尝试三种类型，谁先成功就用谁：
+ *  1. multiDeviceConnection —— 多设备连接类保活，无需定位权限。
+ *  2. dataTransfer          —— 数据传输类。不需要额外授权，但系统要求持续有进展，
+ *                              超过 10 分钟无更新会被撤销，所以每 4 分钟刷新一次。
+ *  3. taskKeeping           —— 计算类保活。PC / 2in1 原生可用；平板、手机属受限类型，
+ *                              需要 ACL 权限 KEEP_BACKGROUND_RUNNING_SYSTEM，普通应用拿不到，会失败。
+ *
+ * 注：早期版本曾使用 location 类型，但自 1.2.7.17 起已从 MODES 中移除（实测会挂起不返回，
+ * 且不应为保活申请定位权限）；下方 startLocWatch/stopLocWatch 为历史保留的未调用方法。
  *
  * 申请成功后通知栏会出现一条无提示音的常驻通知（长时任务的强制要求，点它回应用）。
  */
@@ -41,10 +42,12 @@ const REFRESH_MS: number = 240000;
  * 我们不需要定位，不该为了保活去骗一个定位权限。
  */
 const MODES: string[] = [
-  'multiDeviceConnection',
   'dataTransfer',
+  'multiDeviceConnection',
   'taskKeeping'
 ];
+
+export type KeepListener = (running: boolean, mode: string, msg: string) => void;
 
 export class KeepAlive {
   private static running: boolean = false;
@@ -54,6 +57,45 @@ export class KeepAlive {
   private static ctx: common.UIAbilityContext | null = null;
   private static locOn: boolean = false;
   private static fixCount: number = 0;
+  private static cancelSubscribed: boolean = false;
+  private static listener: KeepListener | null = null;
+  private static reassertP: Promise<boolean> | null = null;
+
+  static setListener(cb: KeepListener | null): void {
+    KeepAlive.listener = cb;
+  }
+
+  private static notify(): void {
+    const cb: KeepListener | null = KeepAlive.listener;
+    if (cb !== null) {
+      try {
+        cb(KeepAlive.running, KeepAlive.mode, KeepAlive.msg);
+      } catch (e) {
+      }
+    }
+  }
+
+  private static ensureCancelWatch(): void {
+    if (KeepAlive.cancelSubscribed) {
+      return;
+    }
+    try {
+      backgroundTaskManager.on('continuousTaskCancel', (info: backgroundTaskManager.ContinuousTaskCancelInfo) => {
+        hilog.warn(DOMAIN, TAG, 'continuousTaskCancel fired: reason=%{public}d id=%{public}d',
+          info.reason, info.id);
+        KeepAlive.disarm();
+        KeepAlive.stopLocWatch();
+        KeepAlive.running = false;
+        KeepAlive.mode = '';
+        KeepAlive.msg = '系统已撤回长时保活（reason ' + info.reason + '），跨应用长任务请激活后台';
+        KeepAlive.notify();
+      });
+      KeepAlive.cancelSubscribed = true;
+    } catch (e) {
+      const err = e as BusinessError;
+      hilog.warn(DOMAIN, TAG, 'subscribe continuousTaskCancel failed: %{public}s', JSON.stringify(err));
+    }
+  }
 
   static isRunning(): boolean {
     return KeepAlive.running;
@@ -102,6 +144,7 @@ export class KeepAlive {
       return r;
     }
 
+    KeepAlive.ensureCancelWatch();
     const errs: string[] = [];
     for (let i = 0; i < MODES.length; i++) {
       const m: string = MODES[i];
@@ -181,8 +224,12 @@ export class KeepAlive {
       hilog.info(DOMAIN, TAG, 'continuous task refreshed');
     } catch (e) {
       const err = e as BusinessError;
-      KeepAlive.msg = '刷新失败（可能已被系统撤销）：' + err.code + ' ' + err.message;
+      KeepAlive.running = false;
+      KeepAlive.mode = '';
+      KeepAlive.disarm();
+      KeepAlive.msg = '长时保活已失效（已被系统撤销）：' + err.code + ' ' + err.message;
       hilog.warn(DOMAIN, TAG, 'refresh failed: %{public}s', JSON.stringify(err));
+      KeepAlive.notify();
     }
   }
 
@@ -220,8 +267,18 @@ export class KeepAlive {
     KeepAlive.locOn = false;
   }
 
-  /** 回到前台时对账：以为自己开着、其实被系统撤了，就重新申请 */
-  static async reassert(ctx: common.UIAbilityContext): Promise<boolean> {
+  /** 回到前台时对账：以为自己开着、其实被系统撤了，就重新申请或如实通知 UI */
+  static reassert(ctx: common.UIAbilityContext): Promise<boolean> {
+    if (KeepAlive.reassertP !== null) {
+      return KeepAlive.reassertP;
+    }
+    KeepAlive.reassertP = KeepAlive.doReassert(ctx).finally(() => {
+      KeepAlive.reassertP = null;
+    });
+    return KeepAlive.reassertP;
+  }
+
+  private static async doReassert(ctx: common.UIAbilityContext): Promise<boolean> {
     if (!KeepAlive.running) {
       return false;
     }
@@ -236,7 +293,9 @@ export class KeepAlive {
       hilog.warn(DOMAIN, TAG, 'reassert failed, retry start: %{public}s', JSON.stringify(err));
       KeepAlive.running = false;
       KeepAlive.mode = '';
+      KeepAlive.disarm();
       const r: KeepResult = await KeepAlive.start(ctx);
+      KeepAlive.notify();
       return r.ok;
     }
   }

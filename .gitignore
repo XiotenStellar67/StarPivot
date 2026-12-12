@@ -3,9 +3,11 @@ entry/build/
 build/
 .hvigor/
 oh_modules/
+node_modules/
 .preview/
 .idea/
 dist/
+.ohos/
 
 # 本机配置与签名材料（切勿提交）
 local.properties
@@ -13,11 +15,24 @@ signing/
 *.p12
 *.p7b
 *.cer
+*.csr
 *.hap
 *.hsp
+tools/probe-profile.py
+release/_sign-probe/
+release/*.hap
+release/*.app
 
-# 日志与临时文件
+# hvigor 每次构建按 buildMode 生成的模块版本桩（内容含 BUILD_MODE_NAME='debug'）
+# 提交它会让 release 构建读到 debug 桩，且每次构建都产生无意义的 diff
+BuildProfile.ets
+
+# 日志、临时文件与 AI 审查中间报告
 *.log
 build.log
+.dsh-*.md
+.verify-*.md
+.final-*.md
+.crosscheck-*.md
 Thumbs.db
 .DS_Store

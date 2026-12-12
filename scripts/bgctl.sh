@@ -14,8 +14,8 @@ set -euo pipefail
 BUNDLE="${BUNDLE:-com.starpivot.xs}"
 MODULE="entry_test"
 RUNNER="OpenHarmonyTestRunner"
-STATUS="/data/app/el2/100/base/$BUNDLE/haps/entry/files/background-status.json"
-STOP="/data/app/el2/100/base/$BUNDLE/haps/entry/files/background-stop.flag"
+STATUS="/data/app/el2/100/base/$BUNDLE/files/background-status.json"
+STOP="/data/app/el2/100/base/$BUNDLE/files/background-stop.flag"
 
 need_hdc() { command -v hdc > /dev/null || { echo "PATH 里没有 hdc" >&2; exit 1; }; }
 
@@ -24,7 +24,7 @@ case "${1:-}" in
     need_hdc
     SECS="${2:-0}"
     echo "== 拉起后台会话（$SECS 秒，0=不限）"
-    hdc shell "aa test -b $BUNDLE -m $MODULE -s unittest $RUNNER -s mode worker -s seconds $SECS -w 3" || true
+    hdc shell "aa test -b $BUNDLE -m $MODULE -s unittest $RUNNER -s mode worker -s seconds $SECS -w 43200" || true
     echo "注：aa test 会因为 -w 超时而返回 Timeout 文案，这是预期行为。"
     sleep 3
     hdc shell "cat $STATUS" || echo "（还读不到心跳，再等几秒）"

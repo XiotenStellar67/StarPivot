@@ -5,6 +5,8 @@
   "main": "",
   "author": "",
   "license": "",
-  "dependencies": {}
+  "dependencies": {
+    "starpivot_common": "file:../starpivot_common"
+  }
 }
 

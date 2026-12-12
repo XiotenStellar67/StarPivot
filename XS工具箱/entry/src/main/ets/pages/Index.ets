@@ -7,6 +7,7 @@ import { fileIo as fs } from '@kit.CoreFileKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { display, window } from '@kit.ArkUI';
 import { BusinessError } from '@kit.BasicServicesKit';
+import { DEFAULT_TARGETS, WarmTarget, WarmResult, buildCmd, parseBytes, humanBytes, parseMemDump, MemStat, report } from '../common/WarmUp';
 
 const STORE: string = 'xstools';
 /** 长列表最多渲染这么多行：进程/应用动辄上百，全量建节点会明显卡顿 */
@@ -579,6 +580,18 @@ struct Index {
   @State swipeX2: string = '400';
   @State swipeY2: string = '600';
   @State screenMsg: string = '';
+
+  // ---- 内存预热 ----
+  /** 正在跑预热 */
+  @State warmBusy: boolean = false;
+  /** 预热输出报告 */
+  @State warmText: string = '';
+  /** 预热状态提示 */
+  @State warmMsg: string = '';
+  /** 已热字节（跨批累加，给用户一个总量感） */
+  @State warmTotal: number = 0;
+  /** 当前内存快照 */
+  @State memStat: MemStat = { totalKB: -1, usedKB: -1, availKB: -1, cacheKB: -1 };
   @State shotW: string = '1600';
   @State shotH: string = '0';
   @State showSettings: boolean = false;
@@ -902,6 +915,110 @@ struct Index {
     this.diagMsg = r.code === 0 ? ('完成 · ' + r.out.length + ' 字符') : ('失败：' + r.out);
     this.diagBusy = false;
     this.log('诊断 ' + kind + ' code ' + r.code);
+  }
+
+  // ---------- 内存预热 ----------
+
+  /**
+   * 刷新内存快照。
+   *
+   * 单独成一个方法而不是塞进 runDiag，是因为预热前后都要看一次，
+   * 「热了多少」要和「缓存涨了多少」对上才有说服力。
+   */
+  private async refreshMem(): Promise<void> {
+    const r: ExecResult = await Gateway.memDump();
+    const st: MemStat = parseMemDump(r.out);
+    this.memStat = st;
+  }
+
+  /**
+   * 跑一轮预热。
+   *
+   * 逐条串行执行而不是并行：预热本身就是在抢 IO，
+   * 并发只会让开机后正忙的系统更卡。每条之间留一点间隔同理。
+   */
+  private async runWarmUp(): Promise<void> {
+    if (this.warmBusy) {
+      return;
+    }
+    this.warmBusy = true;
+    this.warmMsg = '预热中…';
+    this.warmText = '';
+
+    const before: MemStat = this.memStat;
+    const results: WarmResult[] = [];
+
+    for (let i = 0; i < DEFAULT_TARGETS.length; i++) {
+      const t: WarmTarget = DEFAULT_TARGETS[i];
+      this.warmMsg = '预热中… (' + (i + 1) + '/' + DEFAULT_TARGETS.length + ') ' + t.label;
+      const t0: number = Date.now();
+      const r: ExecResult = await Gateway.exec(buildCmd(t), 12000);
+      const ms: number = Date.now() - t0;
+      const bytes: number = parseBytes(r.out);
+      const ok: boolean = r.code === 0 && bytes > 0;
+      const item: WarmResult = {
+        label: t.label,
+        ok: ok,
+        bytes: bytes,
+        ms: ms,
+        err: ok ? '' : (r.code !== 0 ? ('code ' + r.code) : '无可读目标')
+      };
+      results.push(item);
+      // 让出一下，避免连跑把界面卡住
+      await new Promise<void>((res) => setTimeout(res, 30));
+    }
+
+    // 预热后再读一次内存，看缓存有没有涨
+    await this.refreshMem();
+    const after: MemStat = this.memStat;
+
+    let gained: number = 0;
+    if (before.cacheKB > 0 && after.cacheKB > 0) {
+      gained = after.cacheKB - before.cacheKB;
+    }
+
+    let body: string = report(results);
+    if (gained !== 0) {
+      body += '\n\n页缓存: ' + (before.cacheKB > 0 ? humanBytes(before.cacheKB * 1024) : '未知') +
+        ' → ' + (after.cacheKB > 0 ? humanBytes(after.cacheKB * 1024) : '未知') +
+        (gained > 0 ? ('  (+' + humanBytes(gained * 1024) + ')') : '');
+    }
+    body += '\n\n提示：这次热起来的内容会一直留在内存里，直到系统为别的应用回收它。';
+
+    this.warmText = body;
+    let sum: number = 0;
+    for (let i = 0; i < results.length; i++) {
+      sum = sum + results[i].bytes;
+    }
+    this.warmTotal = this.warmTotal + sum;
+    this.warmMsg = '完成 · 累计热 ' + humanBytes(this.warmTotal);
+    this.warmBusy = false;
+    this.log('预热完成，共 ' + results.length + ' 项');
+  }
+
+  /** 只读内存现状，不动缓存 */
+  private async peekMem(): Promise<void> {
+    if (this.warmBusy) {
+      return;
+    }
+    this.warmBusy = true;
+    this.warmMsg = '读取内存…';
+    await this.refreshMem();
+    const st: MemStat = this.memStat;
+    const lines: string[] = [];
+    lines.push('总量  ' + (st.totalKB > 0 ? humanBytes(st.totalKB * 1024) : '未知'));
+    lines.push('已用  ' + (st.usedKB > 0 ? humanBytes(st.usedKB * 1024) : '未知') +
+      (st.totalKB > 0 && st.usedKB > 0 ? ('  (' + Math.round(st.usedKB * 100 / st.totalKB) + '%)') : ''));
+    lines.push('可用  ' + (st.availKB > 0 ? humanBytes(st.availKB * 1024) : '未知'));
+    lines.push('缓存  ' + (st.cacheKB > 0 ? humanBytes(st.cacheKB * 1024) : '未知'));
+    if (st.totalKB <= 0) {
+      lines.push('');
+      lines.push('（这台设备的 hidumper 输出格式这里没解析到，');
+      lines.push('  可到「诊断」页点「内存全表」看原始输出）');
+    }
+    this.warmText = lines.join('\n');
+    this.warmMsg = '已刷新';
+    this.warmBusy = false;
   }
 
   private tokens(line: string): string[] {
@@ -2280,7 +2397,7 @@ struct Index {
     Column() {
       Column({ space: 3 }) {
         Text('XS工具箱').fontSize(fsz(20)).fontWeight(FontWeight.Bold).fontColor(ACCENT)
-        Text('com.StPvt.tools.xs').fontSize(fsz(10)).fontColor(MUTED).maxLines(1)
+        Text('com.starpivot.tools.xs').fontSize(fsz(10)).fontColor(MUTED).maxLines(1)
       }
       .alignItems(HorizontalAlign.Start)
       .width('100%')
@@ -3209,6 +3326,49 @@ struct Index {
         }
         .padding(12).backgroundColor(CARD).borderRadius(18).width('100%')
 
+        // ---- 内存预热 ----
+        Column({ space: 10 }) {
+          Row({ space: 8 }) {
+            Text('内存预热').fontSize(fsz(12)).fontColor(TEXT).fontWeight(FontWeight.Medium).layoutWeight(1)
+            Text(this.warmTotal > 0 ? humanBytes(this.warmTotal) : '')
+              .fontSize(fsz(10)).fontColor(ACCENT)
+          }
+          .width('100%')
+
+          Text('把常用系统文件先读进内存，让页缓存提前建立。开机后马上跑一遍，之后就快一些。')
+            .fontSize(fsz(10)).fontColor(MUTED).width('100%').lineHeight(fsz(15))
+
+          Row({ space: 8 }) {
+            Button(this.warmBusy ? '预热中…' : '开始预热')
+              .layoutWeight(1).height(38).fontSize(fsz(12))
+              .backgroundColor(ACCENT).fontColor(ON_ACCENT)
+              .enabled(!this.warmBusy)
+              .onClick(() => {
+                this.runWarmUp();
+              })
+            Button('看内存')
+              .width(88).height(38).fontSize(fsz(12))
+              .backgroundColor(CARD2).fontColor(ACCENT)
+              .enabled(!this.warmBusy)
+              .onClick(() => {
+                this.peekMem();
+              })
+          }
+          .width('100%')
+
+          if (this.warmMsg.length > 0) {
+            Text(this.warmMsg).fontSize(fsz(10)).fontColor(MUTED).width('100%')
+          }
+
+          if (this.warmText.length > 0) {
+            Text(this.warmText)
+              .fontSize(fsz(10)).fontColor(TEXT).width('100%')
+              .fontFamily('monospace').lineHeight(fsz(16))
+              .padding(10).backgroundColor(CARD2).borderRadius(10)
+          }
+        }
+        .padding(12).backgroundColor(CARD).borderRadius(18).width('100%')
+
         Column({ space: 8 }) {
           Text('指定查询').fontSize(fsz(12)).fontColor(TEXT).fontWeight(FontWeight.Medium).width('100%')
           Row({ space: 8 }) {
@@ -3633,7 +3793,7 @@ struct Index {
             Text('XS Toolbox').fontSize(fsz(12)).fontColor(MUTED)
           }
           .alignItems(VerticalAlign.Bottom)
-          Text('v' + (this.appVer.length > 0 ? this.appVer : '1.0.0') + ' · com.StPvt.tools.xs')
+          Text('v' + (this.appVer.length > 0 ? this.appVer : '1.0.0') + ' · com.starpivot.tools.xs')
             .fontSize(fsz(11)).fontColor(MUTED)
         }
         .alignItems(HorizontalAlign.Start)

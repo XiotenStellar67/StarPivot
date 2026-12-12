@@ -3,12 +3,15 @@ import { preferences } from '@kit.ArkData';
 import { common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
-import { ApiServer } from '../../../main/ets/common/ApiServer';
-import { Gateway } from '../../../main/ets/common/Gateway';
+import { ApiServer } from 'starpivot_common';
+import { ExecResult } from 'starpivot_common';
+import { Gateway } from 'starpivot_common';
+import { LocalHdc } from 'starpivot_common';
+import { HotspotKeepAlive, HotspotStats } from 'starpivot_common';
 import {
   BackgroundStatus, HEARTBEAT_MS, MAX_RUN_SECONDS, STATUS_FILE, STOP_FILE, writeTextAtomic,
-  ApiConfig, API_CONFIG_FILE
-} from '../../../main/ets/common/BackgroundSpec';
+  ApiConfig, API_CONFIG_FILE, isStrongToken
+} from 'starpivot_common';
 
 /**
  * HeadlessWorker —— 真正在后台干活的进程体。
@@ -54,6 +57,13 @@ class HeadlessWorker {
   private heartbeatTimer: number = -1;
   private storageFailed: boolean = false;
   private runSeconds: number = 0;
+  /** 热点保活是否已挂上（serveGateway 返回后起，shutdown 里停） */
+  private hotspotStarted: boolean = false;
+  /**
+   * 开关的落点。默认 true：老版本写的配置文件里没有 hotspotKeep 字段，
+   * 读不到就等于没关 —— 这个功能关着的代价是热点静默断连，宁可默认开。
+   */
+  private hotspotEnabled: boolean = true;
 
   constructor(ctx: common.Context, runSeconds: number) {
     this.ctx = ctx;
@@ -135,6 +145,14 @@ class HeadlessWorker {
 
       await this.serveGateway();
 
+      // ── 热点保活：serveGateway() 返回后启动 ──────────────────────────
+      // 放在这个位置而不是 serveGateway 内部，是因为后者有多条 early return
+      // （读不到配置 / 接口开关没开 / 令牌不足 / 端口非法 / 端口被占）——
+      // 这些情况下网关不干活，可热点更不该断，保活必须照跑。
+      // 保活只依赖 Gateway.exec 的 shell 通道，不依赖 listener 是否绑上，
+      // 所以在这里挂一次就覆盖了全部路径。
+      this.startHotspot(this.hotspotEnabled);
+
       // 主循环：只做三件事 —— 看停止标记、看是否到期、刷新计数
       while (!this.isExpired() && !this.storageFailed) {
         if (this.stopRequested()) {
@@ -154,7 +172,9 @@ class HeadlessWorker {
     } catch (e) {
       this.reportError(e as BusinessError, '后台会话异常');
     } finally {
-      this.shutdown();
+      // [SP-FIX-WORKER-STOP-AWAIT] 必须 await：让 api.stop() 的 close() 真正完成，
+      // 端口释放后再让 run() 返回，否则主界面抢 18790 必失败。
+      await this.shutdown();
     }
     return this.status;
   }
@@ -173,6 +193,8 @@ class HeadlessWorker {
     let port: number = 18790;
     let token: string = '';
     let shell: boolean = false;
+    let listenAll: boolean = false;
+    let hotspot: boolean = true;
     let got: boolean = false;
 
     // ── 先读 base 级共享配置文件 ──────────────────────────────────────
@@ -206,9 +228,12 @@ class HeadlessWorker {
         port = typeof cfg.apiPort === 'number' ? cfg.apiPort : 18790;
         token = typeof cfg.token === 'string' ? cfg.token : '';
         shell = cfg.apiShell === true;
+        listenAll = cfg.listenAll === true;
+        // 热点保活默认开：字段缺失（老版本写的配置文件）也按开处理
+        hotspot = cfg.hotspotKeep !== false;
         got = true;
         this.logLine('网关配置来自共享文件：on=' + on + ' port=' + port
-          + ' tokenLen=' + token.length + ' shell=' + shell);
+          + ' tokenLen=' + token.length + ' shell=' + shell + ' listenAll=' + listenAll);
       }
     } catch (e) {
       this.logLine('共享配置读取失败：' + (e as Error).message);
@@ -222,6 +247,8 @@ class HeadlessWorker {
         port = store.getSync('apiPort', 18790) as number;
         token = store.getSync('token', '') as string;
         shell = store.getSync('apiShell', false) as boolean;
+        listenAll = store.getSync('listenAll', false) as boolean;
+        hotspot = store.getSync('hotspotKeep', true) as boolean;
         got = on || token.length > 0;
         this.logLine('网关配置来自 preferences：on=' + on + ' tokenLen=' + token.length);
       } catch (e) {
@@ -242,13 +269,21 @@ class HeadlessWorker {
         port = store2.getSync('apiPort', 18790) as number;
         token = store2.getSync('token', '') as string;
         shell = store2.getSync('apiShell', false) as boolean;
+        listenAll = store2.getSync('listenAll', false) as boolean;
+        hotspot = store2.getSync('hotspotKeep', true) as boolean;
         got = on || token.length > 0;
         this.logLine('网关配置来自 entry 模块 preferences：on=' + on + ' port=' + port
-          + ' tokenLen=' + token.length + ' shell=' + shell);
+          + ' tokenLen=' + token.length + ' shell=' + shell + ' listenAll=' + listenAll);
       } catch (e) {
         this.logLine('entry 模块 context 读取失败：' + (e as Error).message);
       }
     }
+
+    // 开关在这里落位：必须在下面所有 early return 之前。
+    // 那几条 return（配置读不到 / 接口开关没开 / 令牌不足 / 端口非法）都是
+    // 「网关不干活」的状态，而热点保活恰恰在这些状态下最该跑 —— 所以提前把
+    // 值记到成员上，由 run() 在 serveGateway() 返回后统一 startHotspot()。
+    this.hotspotEnabled = hotspot;
 
     if (!got) {
       this.status.state = 'waiting';
@@ -263,9 +298,12 @@ class HeadlessWorker {
       this.saveStatus();
       return;
     }
-    if (token.length < 12) {
+    // [SP-FIX-TOKEN] 判据与 ApiServer.start() 的闸门保持同一套（isStrongToken），
+    // 否则会出现「这里放行、那里抛错」的割裂：比如历史硬编码兜底值有 23 个字符，
+    // 旧的 length < 12 判据会放行，然后被 ApiServer 拒绝，报错信息看着像端口问题。
+    if (!isStrongToken(token)) {
       this.status.state = 'waiting';
-      this.status.message = '本机令牌尚未生成，先打开一次主界面再激活';
+      this.status.message = '本机令牌尚未生成或强度不足，先打开一次主界面再激活';
       this.saveStatus();
       return;
     }
@@ -277,13 +315,28 @@ class HeadlessWorker {
       return;
     }
 
-    Gateway.init(this.ctx);
+    // 开关在这里落位：上面每个 early return 之前都已经读到 hotspot 了，
+    // 但那些路径不会走到下面这段，所以要在分叉前把值记到成员上，
+    // 由 run() 在 serveGateway() 返回后统一调用 startHotspot()。
+    this.hotspotEnabled = hotspot;
+
+    // [DSH-FIX-P03] 传入 entry 主模块上下文，避免跨模块 preferences 隔离导致密钥/connMode/PIN 丢失
+    let gwCtx: common.Context = this.ctx;
+    try {
+      gwCtx = this.ctx.createModuleContext('entry');
+    } catch (e) {
+    }
+    LocalHdc.workerMode = true;
+    Gateway.init(gwCtx);
+    this.api.setContext(gwCtx);
     this.api.setShell(shell);
+    this.api.setListenAll(listenAll);
     this.api.setLogger((msg: string) => {
       console.info('[' + TAG + '] ' + msg);
     });
+
     try {
-      await this.api.start(port, token);
+      await this.api.start(port, token, listenAll);
     } catch (e) {
       const err = e as BusinessError;
       this.status.state = 'error';
@@ -297,17 +350,85 @@ class HeadlessWorker {
     this.status.port = port;
     this.status.serving = true;
     this.status.state = 'serving';
-    this.status.message = '后台托管网关 127.0.0.1:' + port;
+    this.status.message = '后台托管网关 ' + this.api.getListenAddress() + ':' + port;
     this.saveStatus();
   }
 
-  private shutdown(): void {
+  /**
+   * 挂上热点保活。
+   *
+   * 为什么在 worker 而不是主进程：主界面被从多任务划掉后，只有 entry_test 里的
+   * 这个无界面进程还活着。保活放在主进程等于没放 —— 界面一没，热点照样断，
+   * 卓易通经 172.17.11.1 的网桥连接跟着一起断。
+   *
+   * executor 注入 Gateway.exec：媒体/网络类命令都走 uid=2000 的 hdcd 通道，
+   * worker 自己没有 ability 上下文，这是它唯一能执行的 shell。
+   */
+  private startHotspot(enabled: boolean): void {
+    if (!enabled) {
+      this.logLine('热点保活开关关闭，跳过');
+      this.status.hotspotOn = false;
+      return;
+    }
+    try {
+      // [SP-FIX-KA-ISOLATE] 保活 ping 加 inFlight 检查：有 API 请求在用 hdcd 通道时跳过本轮。
+      // 热点保活和正常请求共用同一条串行 hdcd 会话，若 ping 与大输出命令（如 bm dump -a -l）
+      // 交错，busy=true 会让保活静默停摆，甚至把会话状态弄脏。45 秒一轮，跳一轮不影响保活。
+      HotspotKeepAlive.setExecutor((cmd: string, timeout: number, endMark: string) => {
+        if (this.api.inFlight > 0) {
+          this.logLine('有 API 请求在途（inFlight=' + this.api.inFlight + '），跳过本轮热点保活 ping');
+          return Promise.resolve('');
+        }
+        return this.shellExec(cmd, timeout, endMark);
+      });
+      HotspotKeepAlive.start();
+      this.hotspotStarted = true;
+      this.status.hotspotOn = true;
+      this.logLine('热点保活已启动，间隔 ' + (new HotspotStats()).intervalMs + 'ms，目标 172.17.11.2/.3');
+    } catch (e) {
+      // 保活失败不能拖垮 worker：网关服务比保活重要
+      this.hotspotStarted = false;
+      this.status.hotspotOn = false;
+      this.logLine('热点保活启动失败：' + (e as Error).message);
+    }
+  }
+
+  /** 把一条命令交给 Gateway.exec，返回 stdout+stderr 合并文本；异常一律转成空串 */
+  private async shellExec(cmd: string, timeout: number, endMark: string): Promise<string> {
+    try {
+      const r: ExecResult = await Gateway.exec(cmd, timeout, endMark);
+      const out: string = r.out !== undefined && r.out !== null ? r.out : '';
+      const err: string = r.err !== undefined && r.err !== null ? r.err : '';
+      return out + err;
+    } catch (e) {
+      return '';
+    }
+  }
+
+  /**
+   * [SP-FIX-WORKER-STOP-AWAIT] 必须 async + await stop()。
+   *
+   * 旧实现 `this.api.stop();` 是裸调用：close() 返回的 Promise 没人等，
+   * run() 立刻 return 让 TestRunner 收工，进程在 close() 完成前就可能被回收，
+   * 端口没真正释放 → 主界面切前台网关时必然 EADDRINUSE，然后触发一串重试。
+   */
+  private async shutdown(): Promise<void> {
+    // 保活先停：它还在往 hdcd 发命令，通道关掉后再发只会制造噪声
+    if (this.hotspotStarted) {
+      try {
+        HotspotKeepAlive.stop();
+      } catch (e) {
+      }
+      this.hotspotStarted = false;
+    }
+    this.status.hotspotOn = false;
     try {
       if (this.api.isRunning) {
         this.status.servedCount = this.api.served;
-        this.api.stop();
+        await this.api.stop();
       }
     } catch (e) {
+      console.warn('[' + TAG + '] api.stop 失败：' + (e as Error).message);
     }
     this.status.serving = false;
     this.status.running = false;
@@ -348,6 +469,16 @@ class HeadlessWorker {
   private saveStatus(): void {
     this.status.heartbeatAt = Date.now();
     this.status.channel = Gateway.active;
+    // 保活统计每次落盘都刷新：主界面靠这几个字段显示「已保活 N 次 · 最后 172.17.11.2」
+    try {
+      const hs: HotspotStats = HotspotKeepAlive.stats();
+      this.status.hotspotOn = hs.running;
+      this.status.hotspotRounds = hs.rounds;
+      this.status.hotspotOk = hs.okRounds;
+      this.status.hotspotLastAt = hs.lastAt;
+      this.status.hotspotPeer = hs.lastPeer;
+    } catch (e) {
+    }
     writeTextAtomic(this.statusPath(), JSON.stringify(this.status));
   }
 

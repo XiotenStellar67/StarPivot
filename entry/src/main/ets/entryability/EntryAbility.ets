@@ -22,7 +22,8 @@ export default class EntryAbility extends UIAbility {
 
     try {
       const mainWin: window.Window = windowStage.getMainWindowSync();
-      mainWin.setWindowKeepScreenOn(true);
+      // [DSH-FIX-P06] 兜底异步 Promise rejection
+      mainWin.setWindowKeepScreenOn(true).catch(() => {});
     } catch (e) {
     }
 
@@ -43,12 +44,13 @@ export default class EntryAbility extends UIAbility {
       }).catch((e: Error) => {
         hilog.warn(0x0000, 'testTag', 'setWindowLayoutFullScreen failed: %{public}s', JSON.stringify(e));
       });
+      // [DSH-FIX-P06] 兜底异步 Promise rejection
       win.setWindowSystemBarProperties({
         statusBarColor: '#00000000',
         statusBarContentColor: '#F2F2F4',
         navigationBarColor: '#00000000',
         navigationBarContentColor: '#F2F2F4'
-      });
+      }).catch(() => {});
     } catch (e) {
       hilog.warn(0x0000, 'testTag', 'window style setup failed: %{public}s', JSON.stringify(e));
     }

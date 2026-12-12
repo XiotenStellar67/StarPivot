@@ -28,6 +28,8 @@ export class Gateway {
   private static checkedAt: number = 0;
   /** 设备信息缓存：ping 不必每次都跑 param get */
   private static infoCache: HealthInfo | null = null;
+  /** [DSH-FIX-P17] 随 Gateway.reset() 单调递增，用于中止 capture / pullBase64 的外层重试循环 */
+  private static resetSeq: number = 0;
 
   /**
    * 把外部传进来的路径 / 包名安全地包成 shell 参数。
@@ -41,10 +43,8 @@ export class Gateway {
   static init(ctx: common.Context): void {
     Gateway.ctx = ctx;
     try {
-      preferences.getPreferences(ctx, PREFS).then((store: preferences.Preferences) => {
-        Gateway.mode = store.getSync(K_MODE, 'auto') as string;
-      }).catch(() => {
-      });
+      const store: preferences.Preferences = preferences.getPreferencesSync(ctx, { name: PREFS });
+      Gateway.mode = store.getSync(K_MODE, 'auto') as string;
     } catch (e) {
     }
   }
@@ -69,6 +69,49 @@ export class Gateway {
   private static closePc(): void {
   }
 
+  /**
+   * [SP-FIX-RESET] 强制丢弃当前所有连接状态。
+   * 供 API 网关在某次请求超时(504)时调用：底层 hdcd 会话若已经僵死，
+   * 不主动 close 会让在途 readFrame 空等到自己的 20s timeout，
+   * 多个超时请求叠加就把串行队列彻底堵死（拔 USB / hdcd 重启后的现象）。
+   * close 之后下一次 exec 会走"未存活 -> 重连"路径，拿到全新会话。
+   */
+  /**
+   * [SP-FIX-RESET] 带 seq 校验的空闲重置（默认路径）。
+   * 超时熔断时用：把发起时刻的 resetSeq 传进来，只有在我们等锁期间没人推进过会话时才 abort。
+   * 防止"下一个请求已经拿到锁、正在跑新会话"时被旧请求的超时误杀。
+   * 立即清 UI 侧状态；hdcd 会话的 abort 异步做（resetIfIdle 内部拿锁 + 校验 seq）。
+   */
+  static reset(seq?: number): void {
+    // [SP-FIX-SEQ-UNIFY] 关键修复：seq 必须在同一个计数器上比较。
+    // 之前用 Gateway.resetSeq 传给 LocalHdc.resetIfIdle(s)，但后者比对的是 LocalHdc.abortSeq，
+    // 两个独立计数器永远不可能相等（除非都恰好是 0），于是 resetIfIdle 每次都直接 return，
+    // 僵死会话永远清不掉，「10 分钟后全部超时」必然复现，而日志只显示「已 reset」。
+    // 现在统一用 LocalHdc 的计数器做校验：调用方取 seq 时应取 LocalHdc.currentSeq()。
+    const s: number = seq === undefined ? LocalHdc.currentSeq() : seq;
+    Gateway.resetSeq++;
+    LocalHdc.resetIfIdle(s);
+    Gateway.active = 'none';
+    Gateway.checkedAt = 0;
+    Gateway.localOk = false;
+    Gateway.pcOk = false;
+    Gateway.infoCache = null;
+  }
+
+  /**
+   * [SP-FIX-RESET-FORCE] 无条件强制重置：worker 自探活确认通道死透时用。
+   * 此时会话已僵死，没有"误杀新会话"的顾虑（根本没有活会话可杀）。
+   */
+  static forceReset(): void {
+    Gateway.resetSeq++;
+    LocalHdc.abort();
+    Gateway.active = 'none';
+    Gateway.checkedAt = 0;
+    Gateway.localOk = false;
+    Gateway.pcOk = false;
+    Gateway.infoCache = null;
+  }
+
   private static context(): common.Context | null {
     return Gateway.ctx;
   }
@@ -77,6 +120,10 @@ export class Gateway {
   static async resolve(force: boolean): Promise<string> {
     if (!force && Gateway.active !== 'none' && Date.now() - Gateway.checkedAt < 60000) {
       return Gateway.active;
+    }
+    if (!force && Gateway.mode === 'auto' && Gateway.active === 'local' && LocalHdc.isAlive()) {
+      Gateway.checkedAt = Date.now();
+      return 'local';
     }
     Gateway.checkedAt = Date.now();
     if (Gateway.mode === 'local') {
@@ -100,7 +147,31 @@ export class Gateway {
     return 'local';
   }
 
-  static async health(): Promise<HealthInfo | null> {
+  /**
+   * [SP-FIX-SEQ-UNIFY] 供 ApiServer 在请求发起时取当前序号，超时 reset 时带回去做校验。
+   *
+   * **必须返回 LocalHdc.currentSeq() 而不是 Gateway.resetSeq**：
+   * reset() 内部会把 seq 传给 LocalHdc.resetIfIdle()，而后者比对的是 LocalHdc.abortSeq。
+   * 若这里返回 Gateway.resetSeq，两套独立计数器永远对不上（除非都恰好为 0），
+   * resetIfIdle 会每次都判「seq 已过时」直接 return —— 僵死会话永远清不掉，
+   * 「10 分钟后全部超时」必然复现，且日志只会显示「已 reset」，极具误导性。
+   * 用同一计数器后，resetIfIdle 才能真正判定「等锁期间有没有新请求推进会话」。
+   */
+  static getResetSeq(): number {
+    return LocalHdc.currentSeq();
+  }
+
+  static isQuickAlive(): boolean {
+    if (Gateway.active === 'local') {
+      return LocalHdc.isAlive();
+    }
+    if (Gateway.active === 'pc') {
+      return Gateway.pcOk;
+    }
+    return false;
+  }
+
+  static async health(fastOnly: boolean = false): Promise<HealthInfo | null> {
     const ch: string = await Gateway.resolve(false);
     if (ch === 'pc') {
       const h: HealthInfo | null = await Broker.health();
@@ -118,7 +189,7 @@ export class Gateway {
     let ok: boolean = false;
     try {
       // 已存活就复用，绝不在 exec 进行中另起一次握手（那会把在途请求的回包冲掉）
-      ok = LocalHdc.isAlive() ? true : await LocalHdc.connectLocked(ctx, false);
+      ok = LocalHdc.isAlive() ? true : await LocalHdc.connectLocked(ctx, fastOnly);
     } catch (e) {
       Gateway.lastError = '本机连接异常：' + (e as Error).message;
       LocalHdc.close();
@@ -168,21 +239,50 @@ export class Gateway {
   }
 
   static async exec(cmd: string, timeout: number = 20000, endMark: string = ''): Promise<ExecResult> {
+    // [SP-FIX-ZERO-OUTPUT-V2] 哨兵只在**本机**通道补。
+    //
+    // 根因：LocalHdc.rawExec 的半死判据是「一帧都没收到 + 静默超过 10 秒」。
+    // 零输出命令（aa force-stop / rm -f / printf >> / base64 -d >）永远不出帧 →
+    // 被误判会话半死 → 断连 → 重连后**把同一条命令再跑一遍**（白等 20 秒 + >> 写坏文件）。
+    //
+    // 为什么不能顺手给 PC 通道也补：
+//   · broker 侧用 shell 的退出状态码，末尾多一条 echo 会把退出码洗成 0；
+    //   · 以 & 结尾的命令拼上 '; echo' 在 sh 下是语法错误；
+    //   · 以 # 注释结尾的命令会把哨兵吞掉。
+    // 所以 PC 通道原样返回，保留真实退出码与语义。
     const ch: string = await Gateway.resolve(false);
     if (ch === 'pc') {
       const r: ExecResult = await Broker.exec(cmd, timeout);
       if (r.code !== -1) {
-        return r;
+        // 调用方自带 endMark（例如 launchCommand 的 SP_SCHEDULED）时，
+        // PC 通道不会像本机那样在哨兵处截断，这里替它截掉，保持两条通道一致。
+        // 注意：自动补的哨兵不走这条分支 —— 那是本机专属，不能给 PC 拼 echo。
+        return endMark.length > 0 ? Gateway.stripMark(r, endMark) : r;
       }
       Gateway.modDropToLocal();
     }
+    // [SP-FIX-RAND-MARK] 自动哨兵每次随机：固定串一旦出现在命令输出里
+    // （读文件、hilog、shell 回显都会），indexOf 就会在那里腰斩。
+    // 调用方自带 endMark 的保持原样，不动它的语义。
+    const mark: string = endMark.length > 0
+      ? endMark
+      : ('@@SPEND' + Math.floor(Math.random() * 1000000000) + '@@');
+    // [SP-FIX-ECHO-MARK] 设备侧 shell 会把命令**回显**回来（pty），而哨兵字面量
+    // 就写在命令里 —— 回显那一份会先被 indexOf 命中，真实输出被腰斩。
+    // 实测：bm dump 的输出变成了「命令本身」，随包模块被误判「不在册」。
+    // 解法：命令里把哨兵拆成两段相邻字符串 —— shell 执行时拼成同一个串输出，
+    // 回显里出现的却是 @@SP""END<id>@@，不构成连续匹配。
+    const echoExpr: string = (endMark.length > 0)
+      ? ('echo ' + mark)
+      : ('echo "@@SP""' + mark.substring(4) + '"');
+    const useCmd: string = endMark.length > 0 ? cmd : (cmd + '\n' + echoExpr);
     const ctx: common.Context | null = Gateway.context();
     if (ctx === null) {
       const fail: ExecResult = { code: -1, out: '', err: '缺少上下文' };
       return fail;
     }
     try {
-      const out: string = await LocalHdc.exec(ctx, cmd, timeout, endMark);
+      const out: string = await LocalHdc.exec(ctx, useCmd, timeout, mark);
       const ok: ExecResult = { code: 0, out: out, err: '' };
       return ok;
     } catch (e) {
@@ -193,14 +293,23 @@ export class Gateway {
     }
   }
 
-  /** 硬超时兜底：断链并丢弃卡死的锁链，让下一条命令能重新建连（ApiServer 的队列超时用） */
-  static abortChannel(): void {
-    LocalHdc.abort();
-  }
-
-  /** 大输出命令统一带结束标记：收到哨兵就立刻返回，不靠空闲窗口猜，避免白等与截断 */
+  /** 大输出命令统一带结束标记：收到哨兵就立刻返回，不靠空闲窗口猜 */
   static async execMarked(cmd: string, timeout: number = 20000): Promise<ExecResult> {
-    return await Gateway.exec(cmd + '; echo; echo @@SPEND@@', timeout, '@@SPEND@@');
+    let c: string = cmd.trim();
+    while (c.endsWith(';')) {
+      c = c.substring(0, c.length - 1).trim();
+    }
+    while (c.startsWith(';')) {
+      c = c.substring(1).trim();
+    }
+    if (c.length === 0) {
+      const empty: ExecResult = { code: 0, out: '', err: '' };
+      return empty;
+    }
+    // [SP-FIX-ZERO-OUTPUT-V2] 哨兵与分隔符统一由 exec() 决定，这里不再拼：
+    // 额外插入一条裸 echo 会让零输出命令的 out 从 '' 变成 '\n'，
+    // 从而骗过调用方的 out.length > 0 判断（空日志文件会被当成有内容）。
+    return await Gateway.exec(c, timeout);
   }
 
   private static modDropToLocal(): void {
@@ -209,6 +318,20 @@ export class Gateway {
     }
   }
 
+  /** 在调用方给定的哨兵处截断（仅 PC 通道需要；本机通道由 LocalHdc 负责） */
+  private static stripMark(r: ExecResult, endMark: string): ExecResult {
+    if (endMark.length === 0) {
+      return r;
+    }
+    const i: number = r.out.indexOf(endMark);
+    if (i < 0) {
+      return r;
+    }
+    const ok: ExecResult = { code: r.code, out: r.out.substring(0, i), err: r.err };
+    return ok;
+  }
+
+
   // ---------- 能力封装（与 Broker 同名，UI 无感切换） ----------
 
   static async identify(): Promise<string> {
@@ -216,13 +339,34 @@ export class Gateway {
     return r.code === 0 ? r.out.trim() : (r.err.length > 0 ? r.err.trim() : ('exit ' + r.code));
   }
 
-  static async capture(width: number = 1600, height: number = 0): Promise<string> {
+  /**
+   * [SP-FIX-CAPTURE-FASTFAIL] 截屏。
+   *
+   * 旧实现的三个致命问题（用户反馈「截图还是会挂」）：
+   *   1. 三次失败重试每次 30 秒超时 → 最坏要等 90 秒，界面看起来就是卡死；
+   *   2. 设备侧错误被 `>/dev/null 2>&1` 吞掉，失败只知道「截屏失败」，无从排查；
+   *   3. 只走缩放路径，缩放一旦不被支持（或参数越界）就永远失败，没有退回原分辨率。
+   *
+   * 现在的策略：
+   *   · 总预算 CAPTURE_BUDGET_MS，超预算立刻收手返回失败，绝不拖住 UI；
+   *   · 第 1 轮：按 720 宽等比缩放宽高各传 -w/-h；
+   *   · 第 2 轮：完全不带 -w/-h（原分辨率，实测 1280×2832 稳定可用）；
+   *   · 设备侧 stderr 带回来，失败原因写进 lastCaptureError，ApiServer 原样透出；
+   *   · base64 头部校验 JPEG 魔数（/9j/），截断/空文件当场识别。
+   */
+  static lastCaptureError: string = '';
+
+  static async capture(width: number = 720, height: number = 0): Promise<string> {
     const shot: string = '/data/local/tmp/.sp_shot.jpeg';
-    const exp: number = width <= 0 ? -1 : Math.max(600, width);
-    // snapshot_display 的 -w/-h 是独立生效的：只给宽度会把高度留在原值，画面被压扁。
-    // 不指定高度时按屏幕真实比例推导行高。
-    let dw: number = 2800;
-    let dh: number = 1840;
+    const MAX_SHOT_BYTES: number = 192 * 1024;
+    const MAX_B64_CHARS: number = 280 * 1024;
+    /** 整次 capture 的硬预算：超过就返回失败，UI 最多等这么久 */
+    const BUDGET_MS: number = 20000;
+    const t0: number = Date.now();
+    Gateway.lastCaptureError = '';
+
+    let dw: number = 1280;
+    let dh: number = 2832;
     try {
       const d: display.Display = display.getDefaultDisplaySync();
       if (d.width > 0 && d.height > 0) {
@@ -231,48 +375,165 @@ export class Gateway {
       }
     } catch (e) {
     }
-    const wPx: number = exp < 0 ? dw : exp;
-    const hPx: number = height > 0 ? Math.max(400, height) : Math.round(wPx * dh / dw);
-    const geo: string = exp < 0 && height <= 0
-      ? '' : (' -w ' + String(wPx) + ' -h ' + String(hPx));
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const r: ExecResult = await Gateway.exec(
-        'rm -f ' + shot + '; snapshot_display' + geo + ' -f ' + shot + ' >/dev/null 2>&1; ' +
-          'echo @@SZ@@; stat -c %s ' + shot + ' 2>/dev/null || wc -c < ' + shot + '; echo @@END@@',
-        30000, '@@END@@');
-      if (r.code !== 0) {
+
+    // [SP-FIX-CAPTURE-CLAMP] 宽高都要钳到真实屏幕范围内。
+    // 旧代码 Math.max(480, width) 不设上限：Index.ets 的 shotW 默认 '1600'，
+    // 比 Mate 80 的 1280 还大，snapshot_display 拿放大参数白耗一轮预算。
+    // height 参数则被完全忽略 —— 调用方传了也无效。
+    const wantW: number = width > 0 ? Math.min(dw, Math.max(480, Math.round(width))) : 0;
+    const wantH: number = height > 0 ? Math.min(dh, Math.max(400, Math.round(height))) : 0;
+    // [SP-FIX-CAPTURE-RETRY] 两轮都保留：即使 wantW === 0（调用方要原分辨率），
+    // 也必须有第二轮 —— snapshot_display 偶发瞬时失败很常见，一轮定生死太脆。
+    // 旧实现 wantW===0 时 plans=[0] 只剩一轮，是相对更早版本的退化。
+    const plans: number[] = [];
+    plans.push(wantW);
+    plans.push(0);
+
+    const seq: number = Gateway.resetSeq;
+    for (let attempt = 0; attempt < plans.length; attempt++) {
+      if (Gateway.resetSeq !== seq) {
+        Gateway.lastCaptureError = '网关会话已重置';
+        return '';
+      }
+      const budgetLeft: number = BUDGET_MS - (Date.now() - t0);
+      if (budgetLeft < 4000) {
+        Gateway.lastCaptureError = '截屏超时（预算耗尽）：' + (Gateway.lastCaptureError.length > 0
+          ? Gateway.lastCaptureError : '设备未在预期时间内产出图像');
+        return '';
+      }
+      const curW: number = plans[attempt];
+      // 第 1 轮若调用方给了 height 就用它，否则按屏幕比例推；第 2 轮是原图不带参数
+      const curH: number = curW > 0
+        ? (attempt === 0 && wantH > 0 ? wantH : Math.round(curW * dh / dw))
+        : 0;
+      const geo: string = curW > 0
+        ? (' -w ' + String(curW) + ' -h ' + String(curH))
+        : '';
+      const perTry: number = Math.min(12000, budgetLeft);
+      // stderr 不再丢弃：设备侧的真实报错要能带回来
+      const cmd: string = 'rm -f ' + shot + ';'
+        + ' OUT=$(snapshot_display' + geo + ' -f ' + shot + ' 2>&1); RC=$?;'
+        + ' echo @@RC@@$RC; echo @@OUT@@$OUT;'
+        + ' echo @@SZ@@; stat -c %s ' + shot + ' 2>/dev/null || wc -c < ' + shot + ';'
+        + ' echo @@END@@';
+      let r: ExecResult;
+      try {
+        r = await Gateway.exec(cmd, perTry, '@@END@@');
+      } catch (e) {
+        Gateway.lastCaptureError = '命令通道异常：' + (e as Error).message;
         continue;
       }
-      const i1: number = r.out.indexOf('@@SZ@@');
-      const szRaw: string = i1 >= 0 ? r.out.substring(i1 + 6).trim() : '';
+      if (Gateway.resetSeq !== seq) {
+        Gateway.lastCaptureError = '网关会话已重置';
+        return '';
+      }
+      const devOut: string = r.out;
+
+      const iSz: number = devOut.indexOf('@@SZ@@');
+      const szRaw: string = iSz >= 0 ? devOut.substring(iSz + 6).trim() : '';
       const size: number = Number.parseInt(szRaw, 10);
       if (!(size > 1024)) {
+        // 把设备侧原始回显抖出来，这是唯一能定位「为什么拍不出来」的线索
+        let detail: string = '';
+        const iOut: number = devOut.indexOf('@@OUT@@');
+        if (iOut >= 0) {
+          const endOut: number = iSz >= 0 ? iSz : devOut.length;
+          detail = devOut.substring(iOut + 7, endOut).trim();
+        }
+        if (detail.length === 0 && r.err.length > 0) {
+          detail = r.err.trim();
+        }
+        Gateway.lastCaptureError = '设备侧未产出图像'
+          + (size >= 0 && !isNaN(size) ? ('（文件 ' + String(size) + ' 字节）') : '')
+          + (detail.length > 0 ? ('：' + detail.substring(0, 200)) : '');
+        console.info('[SP-GW] 截屏第 ' + String(attempt + 1) + ' 轮失败：' + Gateway.lastCaptureError);
         continue;
       }
-      const b64: string = await Gateway.pullBase64(shot, size);
-      if (b64.length > 0) {
-        return b64;
+      if (size > MAX_SHOT_BYTES) {
+        // 只有第 1 轮还有降档空间；第 2 轮已是原图，超限也照发（宁可慢也不要失败）
+        console.info('[SP-GW] 截图文件偏大 (' + String(size) + 'B)');
       }
-      console.info('[SP-GW] 截屏校验失败，重试 ' + String(attempt + 1));
+      // [SP-FIX-CAPTURE-BUDGET] pullBase64 内部是 60s/90s × 2 次重试，必须把剩余预算传进去，
+      // 否则它能单独跑满两分钟，把 ApiServer 的 35s 超时和单条 hdcd 会话一起拖死。
+      const pullBudget: number = BUDGET_MS - (Date.now() - t0);
+      if (pullBudget < 3000) {
+        Gateway.lastCaptureError = '截屏后剩余预算不足（' + String(pullBudget) + 'ms），放弃回传';
+        return '';
+      }
+      const b64: string = await Gateway.pullBase64(shot, size, pullBudget);
+      if (Gateway.resetSeq !== seq) {
+        Gateway.lastCaptureError = '网关会话已重置';
+        return '';
+      }
+      if (b64.length === 0) {
+        Gateway.lastCaptureError = '图像回传失败（base64 为空或长度校验不过）';
+        console.info('[SP-GW] ' + Gateway.lastCaptureError);
+        continue;
+      }
+      // JPEG 魔数的 base64 前缀一定是 /9j/
+      if (b64.indexOf('/9j/') !== 0) {
+        Gateway.lastCaptureError = '回传内容不是合法 JPEG（头部 ' + b64.substring(0, 8) + '）';
+        console.info('[SP-GW] ' + Gateway.lastCaptureError);
+        continue;
+      }
+      if (b64.length > MAX_B64_CHARS) {
+        console.info('[SP-GW] base64 偏大 (' + String(b64.length) + ')，仍按原图返回');
+      }
+      Gateway.lastCaptureError = '';
+      return b64;
+    }
+    if (Gateway.lastCaptureError.length === 0) {
+      Gateway.lastCaptureError = '截屏失败（未知原因）';
     }
     return '';
   }
 
-  /** 取回文件的 base64；expectSize 已知时严格校验长度，长度不符视为传输截断并重试 */
-  static async pullBase64(remotePath: string, expectSize: number = 0): Promise<string> {
+  /**
+   * 取回文件的 base64；expectSize 已知时严格校验长度，长度不符视为传输截断并重试。
+   *
+   * [SP-FIX-PULL-BUDGET] 新增 maxMs：调用方（capture）给一个硬预算，内部所有重试
+   * 共享这个预算。旧实现每次重试各自 60s/90s，两次就能跑满两分钟。
+   */
+  static async pullBase64(remotePath: string, expectSize: number = 0, maxMs: number = 0): Promise<string> {
+    const seq: number = Gateway.resetSeq;
+    const pullT0: number = Date.now();
     const ch: string = await Gateway.resolve(false);
+    if (Gateway.resetSeq !== seq) {
+      return '';
+    }
     if (ch === 'pc') {
       const b: string = await Broker.pullBase64(remotePath);
+      if (Gateway.resetSeq !== seq) {
+        return '';
+      }
       if (b.length > 0) {
         return b;
       }
       Gateway.modDropToLocal();
     }
     const want: number = expectSize > 0 ? Math.ceil(expectSize / 3) * 4 : 0;
+    const baseTimeout: number = expectSize > 262144 ? 90000 : 60000;
     for (let attempt = 0; attempt < 2; attempt++) {
+      if (Gateway.resetSeq !== seq) {
+        return '';
+      }
+      // [SP-FIX-PULL-BUDGET] 有硬预算时：剩余不足 3 秒直接放弃，单次超时取 min(基础值, 剩余)
+      let tryTimeout: number = baseTimeout;
+      if (maxMs > 0) {
+        const left: number = maxMs - (Date.now() - pullT0);
+        if (left < 3000) {
+          console.info('[SP-GW] pullBase64 预算耗尽（剩 ' + String(left) + 'ms），放弃回传');
+          return '';
+        }
+        tryTimeout = left < baseTimeout ? left : baseTimeout;
+      }
+      const qp: string = Gateway.q(remotePath);
       const r: ExecResult = await Gateway.exec(
-        'base64 -w 0 "' + remotePath + '" 2>&1; echo; echo @@B64@@',
-        expectSize > 262144 ? 90000 : 60000, '@@B64@@');
+        'base64 -w 0 ' + qp + ' 2>&1; echo; echo @@B64@@',
+        tryTimeout, '@@B64@@');
+      if (Gateway.resetSeq !== seq || r.err.indexOf('中止') >= 0) {
+        return '';
+      }
       if (r.code !== 0) {
         continue;
       }
@@ -302,22 +563,26 @@ export class Gateway {
       Gateway.modDropToLocal();
     }
     const tmp: string = remotePath + '.spb64';
-    await Gateway.exec('rm -f "' + tmp + '"', 15000);
-    const chunk: number = 3000;
+    const qTmp: string = Gateway.q(tmp);
+    const qRemote: string = Gateway.q(remotePath);
+    await Gateway.exec('rm -f ' + qTmp, 15000);
+    // [SP-FIX-CHUNK] 3000 太小：传 1MB 要 350 次 shell 往返。
+    // 本机 shell 的单条命令长度上限远高于 8KB，8000 与 WorkerInstaller 的分片对齐。
+    const chunk: number = 8000;
     for (let i = 0; i < b64.length; i += chunk) {
       const piece: string = b64.substring(i, Math.min(i + chunk, b64.length));
-      const r: ExecResult = await Gateway.exec("printf '%s' '" + piece + "' >> \"" + tmp + '"', 20000);
+      const r: ExecResult = await Gateway.exec('printf %s ' + Gateway.q(piece) + ' >> ' + qTmp, 20000);
       if (r.code !== 0) {
         return false;
       }
     }
     const r2: ExecResult = await Gateway.exec(
-      'base64 -d "' + tmp + '" > "' + remotePath + '" && rm -f "' + tmp + '"', 30000);
+      'base64 -d ' + qTmp + ' > ' + qRemote + ' && rm -f ' + qTmp, 30000);
     return r2.code === 0;
   }
 
   static async tap(x: number, y: number): Promise<ExecResult> {
-    return Gateway.exec('uitest uiInput click ' + Math.round(x) + ' ' + Math.round(y), 15000);
+    return Gateway.execMarked('uitest uiInput click ' + Math.round(x) + ' ' + Math.round(y), 15000);
   }
 
   static async swipe(x1: number, y1: number, x2: number, y2: number, duration: number): Promise<ExecResult> {
@@ -332,23 +597,27 @@ export class Gateway {
     if (v > 40000) {
       v = 40000;
     }
-    return Gateway.exec('uitest uiInput swipe ' + Math.round(x1) + ' ' + Math.round(y1) + ' '
+    return Gateway.execMarked('uitest uiInput swipe ' + Math.round(x1) + ' ' + Math.round(y1) + ' '
       + Math.round(x2) + ' ' + Math.round(y2) + ' ' + v, 15000);
   }
 
   static async keyEvent(name: string): Promise<ExecResult> {
-    return Gateway.exec('uitest uiInput keyEvent ' + name, 15000);
+    if (!/^[A-Za-z0-9_]+$/.test(name)) {
+      const fail: ExecResult = { code: -1, out: '', err: '非法按键名' };
+      return fail;
+    }
+    return Gateway.execMarked('uitest uiInput keyEvent ' + name, 15000);
   }
 
   /** 向当前获得焦点的输入框注入文本（uid 2000 通过 uitest 实现） */
   static async inputText(text: string): Promise<ExecResult> {
     const safe: string = text.split("'").join("'\\''");
-    return Gateway.exec("uitest uiInput text '" + safe + "'", 15000);
+    return Gateway.execMarked("uitest uiInput text '" + safe + "'", 15000);
   }
 
   /** 仅点亮屏幕（power-shell wakeup，非切换，比 Power 键稳） */
   static async wake(): Promise<ExecResult> {
-    return Gateway.exec('power-shell wakeup 2>&1', 15000);
+    return Gateway.execMarked('power-shell wakeup 2>&1', 15000);
   }
 
   /** 本机保存的锁屏 PIN：只在本进程内使用，任何 API 入参都不接受 PIN */
@@ -445,17 +714,17 @@ export class Gateway {
 
   /** 单个应用的完整 bundle 信息（bm dump -n），含权限、UID、主 Ability */
   static async appDetail(bundle: string): Promise<ExecResult> {
-    return Gateway.execMarked('bm dump -n "' + bundle + '" 2>&1', 30000);
+    return Gateway.execMarked('bm dump -n ' + Gateway.q(bundle) + ' 2>&1', 30000);
   }
 
   /** 安装 HAP（必须已签名；replace=true 覆盖安装） */
   static async install(path: string, replace: boolean): Promise<ExecResult> {
-    return Gateway.exec('bm install ' + (replace ? '-r ' : '') + '-p ' + Gateway.q(path) + ' 2>&1', 60000);
+    return Gateway.execMarked('bm install ' + (replace ? '-r ' : '') + '-p ' + Gateway.q(path) + ' 2>&1', 60000);
   }
 
   /** 强停应用（kill -9 对非本 uid 进程无效，这条才管用） */
   static async forceStop(bundle: string): Promise<ExecResult> {
-    return Gateway.exec('aa force-stop ' + Gateway.q(bundle) + ' 2>&1', 15000);
+    return Gateway.execMarked('aa force-stop ' + Gateway.q(bundle) + ' 2>&1', 15000);
   }
 
   /** 系统参数里 uid 2000 可读的那几个 */
@@ -482,7 +751,7 @@ export class Gateway {
   /** 清指定应用的缓存（mode=data 时才清数据，默认只清缓存） */
   static async cleanBundle(bundle: string, mode: string): Promise<ExecResult> {
     const flag: string = mode === 'data' ? '-d' : '-c';
-    return Gateway.exec('bm clean -n ' + Gateway.q(bundle) + ' ' + flag + ' 2>&1', 30000);
+    return Gateway.execMarked('bm clean -n ' + Gateway.q(bundle) + ' ' + flag + ' 2>&1', 30000);
   }
 
   /** 系统事件历史（hisysevent）：可查崩溃、性能、安全、行为四类 */
@@ -536,9 +805,23 @@ export class Gateway {
     return Gateway.execMarked('ls -l /data/log/faultlog/faultlogger 2>&1 | head -3', 20000);
   }
 
-  /** 全进程内存明细：Pss/Vss/Rss/Uss/GL/Graph（hidumper --mem） */
+  /**
+   * 内存概览：`free -m` + `/proc/meminfo` 摘要。
+   *
+   * ── [SP-FIX-MEM] 2026-12-08 实测：不能再用 `hidumper --mem` ────────────
+   * 原实现是 `hidumper --mem 2>&1`，在 HarmonyOS NEXT 7.0.0.111 上**永远不返回**：
+   *   · 直接走 shell 跑，30 秒超时（没有任何输出）
+   *   · 走这个端点（超时 45 秒），也是超时、out 为空
+   * 这个端点还占着 worker 的串行队列，越调用越拖。
+   * 实测可用的替代（都是 0.1 秒级）：
+   *   · `free -m`        → 0.14s，total/used/free/swap 齐全
+   *   · `cat /proc/meminfo` → 0.15s，MemTotal/MemFree/MemAvailable/Cached 等
+   * 两者都跑，拼成一份可读的概览。要逐进程 PSS 明细请用 `/v1/process/detail`。
+   */
   static async memDump(): Promise<ExecResult> {
-    return Gateway.execMarked('hidumper --mem 2>&1', 45000);
+    return Gateway.execMarked(
+      'free -m 2>/dev/null; echo; echo "--- /proc/meminfo (head) ---"; '
+      + 'head -8 /proc/meminfo 2>/dev/null', 20000);
   }
 
   /** 全局 CPU 负载 + 进程占用（hidumper --cpuusage） */
@@ -551,9 +834,17 @@ export class Gateway {
     return Gateway.execMarked('ifconfig 2>&1', 20000);
   }
 
-  /** 全局网络流量（hidumper --net） */
+  /**
+   * 全局网络流量（hidumper --net）。
+   *
+   * ── [SP-FIX-NET] 2026-12-08 实测：必须带 `head` 消费输出 ──────────────
+   * 裸跑 `hidumper --net 2>&1` 会一直吐数据、永不结束，端点 30 秒超时，
+   * 而且**占着 worker 的串行队列**，连带把后面 `/v1/shell` 也拖成「鉴权无响应」。
+   * 加了输出消费者之后实测 2.88 秒正常返回。
+   * 这份数据我们只用到「收到/发出总字节」那两行，后面几百行明细本来就是垃圾。
+   */
   static async netTraffic(): Promise<ExecResult> {
-    return Gateway.execMarked('hidumper --net 2>&1', 30000);
+    return Gateway.execMarked('hidumper --net 2>&1 | head -12', 30000);
   }
 
   /** 单进程详情：线程、FD、挂载（hidumper -p pid） */
@@ -656,20 +947,44 @@ export class Gateway {
     return Gateway.execMarked('cat ' + Gateway.q(path) + ' 2>&1', 30000);
   }
 
+  /** 带体积上限的读取（给 HTTP /v1/file/read 兜底，单次 RTT 兼防伪文件无限输出） */
+  static async readFileLimited(path: string, maxBytes: number = 524288): Promise<ExecResult> {
+    const qp: string = Gateway.q(path);
+    const limit: number = maxBytes + 1;
+    const r: ExecResult = await Gateway.execMarked('head -c ' + limit + ' ' + qp + ' 2>&1', 30000);
+    if (r.code === 0 && r.out.length > 0) {
+      const byteLen: number = new util.TextEncoder().encodeInto(r.out).length;
+      if (byteLen > maxBytes) {
+        const fail: ExecResult = {
+          code: -1,
+          out: '',
+          err: '文件过大（> ' + maxBytes + ' B），请改用 /v1/file/base64 或分段读取'
+        };
+        return fail;
+      }
+    }
+    return r;
+  }
+
   static async writeFile(path: string, content: string): Promise<ExecResult> {
-    return Gateway.exec('printf %s ' + Gateway.q(content) + ' > ' + Gateway.q(path) + ' 2>&1', 20000);
+    return Gateway.execMarked('printf %s ' + Gateway.q(content) + ' > ' + Gateway.q(path) + ' 2>&1', 20000);
   }
 
   static async removeFile(path: string): Promise<ExecResult> {
-    return Gateway.exec('rm -f ' + Gateway.q(path) + ' 2>&1', 10000);
+    return Gateway.execMarked('rm -f ' + Gateway.q(path) + ' 2>&1', 10000);
   }
 
   static async killProcess(pid: number): Promise<ExecResult> {
-    return Gateway.exec('kill -9 ' + pid + ' 2>&1', 15000);
+    const safePid: number = Math.floor(pid);
+    if (!Number.isFinite(safePid) || safePid <= 0) {
+      const fail: ExecResult = { code: -1, out: '', err: 'pid 必须为正整数' };
+      return fail;
+    }
+    return Gateway.execMarked('kill -9 ' + safePid + ' 2>&1', 15000);
   }
 
   static async uninstall(bundle: string): Promise<ExecResult> {
-    return Gateway.exec('bm uninstall -n ' + Gateway.q(bundle) + ' 2>&1', 30000);
+    return Gateway.execMarked('bm uninstall -n ' + Gateway.q(bundle) + ' 2>&1', 30000);
   }
 
   static async startApp(bundle: string): Promise<ExecResult> {
@@ -691,7 +1006,7 @@ export class Gateway {
     if (ab.length === 0) {
       ab = 'EntryAbility';
     }
-    return Gateway.exec('aa start -a ' + ab + ' -b ' + Gateway.q(bundle) + ' 2>&1', 20000);
+    return Gateway.execMarked('aa start -a ' + ab + ' -b ' + Gateway.q(bundle) + ' 2>&1', 20000);
   }
 
   static async appList(): Promise<ExecResult> {

@@ -1,0 +1,49 @@
+{
+  "version": "1.2.7.32",
+  "versionCode": 10020102,
+  "artifacts": {
+    "release": {
+      "file": "StarPivot-1.2.7.32-release.hap",
+      "bytes": 1999706,
+      "sha256": "673c2b9c4b63a59a2c7c97474e1238b976a8cf7e8d75495098a00b38d56803d9",
+      "embeddedWorker": {
+        "bytes": 1145003,
+        "sha256": "710325d577c1f26aa02238014d4b0296ce896c69328a196a88a79c7d936356e9",
+        "manifestSha256": "710325d577c1f26aa02238014d4b0296ce896c69328a196a88a79c7d936356e9",
+        "versionCode": 10020102,
+        "anchorFound": true,
+        "profileType": "release",
+        "distributionType": "app_gallery"
+      }
+    },
+    "debug": {
+      "file": "StarPivot-1.2.7.32-debug.hap",
+      "bytes": 2427846,
+      "sha256": "c1beb0d550a5d0515a6693d2199dcef3885a9319d8095856651a4df6fc7754de",
+      "embeddedWorker": {
+        "bytes": 1145073,
+        "sha256": "a58c021889df61de97f57d2b6df40bb8931f1db64dec6598ff79ca98bc419b8b",
+        "manifestSha256": "a58c021889df61de97f57d2b6df40bb8931f1db64dec6598ff79ca98bc419b8b",
+        "versionCode": 10020102,
+        "anchorFound": true,
+        "profileType": "debug",
+        "distributionType": null
+      }
+    },
+    "app": {
+      "file": "StarPivot-1.2.7.32.app",
+      "bytes": 2121683,
+      "sha256": "755ca9b88d054d4d1e9af73bf2f051beb872886badc100cdfba3a7699c11e5fc",
+      "embeddedWorker": {
+        "bytes": 1145003,
+        "sha256": "710325d577c1f26aa02238014d4b0296ce896c69328a196a88a79c7d936356e9",
+        "manifestSha256": "710325d577c1f26aa02238014d4b0296ce896c69328a196a88a79c7d936356e9",
+        "versionCode": 10020102,
+        "anchorFound": true,
+        "profileType": "release",
+        "distributionType": "app_gallery"
+      },
+      "innerHap": "entry-default.hap"
+    }
+  }
+}

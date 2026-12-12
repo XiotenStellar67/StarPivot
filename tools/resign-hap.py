@@ -126,7 +126,7 @@ def sign_app(java, jar, src, dst, cer, p7b, keystore, alias, ks_pwd, key_pwd, al
         "-keystoreFile", keystore,
         "-keyPwd", key_pwd, "-keystorePwd", ks_pwd,
     ]
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     out = (r.stdout or "") + (r.stderr or "")
     if r.returncode != 0 or "sign-app success" not in out:
         tail = "\n".join(out.strip().splitlines()[-12:])
@@ -141,7 +141,7 @@ def verify_app(java, jar, hap):
             [java, "-jar", jar, "verify-app", "-inFile", hap,
              "-outCertChain", str(tmpd / "c.cer"),
              "-outProfile", str(tmpd / "p.p7b")],
-            capture_output=True, text=True)
+            capture_output=True, text=True, encoding="utf-8", errors="replace")
         out = (r.stdout or "") + (r.stderr or "")
         return "verify-app success" in out, out
     finally:

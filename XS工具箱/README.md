@@ -2,7 +2,7 @@
 
 > 星枢（StarPivot）网关的图形化调用端。星枢本体只保留终端，其余六个工具页（屏幕 / 进程 / 文件 / 应用 / 解锁 / 诊断）全部搬到这里，走同一套 HTTP 接口。
 
-**包名** `com.StPvt.tools.xs` ｜ **版本** 1.0.0（versionCode 1000000）｜ **平台** HarmonyOS / OpenHarmony，API 12+ ｜ **许可** MIT
+**包名** `com.starpivot.tools.xs` ｜ **版本** 1.0.0（versionCode 1000000）｜ **平台** HarmonyOS / OpenHarmony，API 12+ ｜ **许可** MIT
 
 需要先装 **星枢 StarPivot ≥ 1.2.2**（当前发布版 1.2.7.1）。
 
