@@ -131,6 +131,142 @@ if command -v sha256sum >/dev/null 2>&1; then
   log "  已生成 SHA256SUMS.txt（$(wc -l < SHA256SUMS.txt) 行）"
 fi
 
+# ---- 4.5) 生成 version.json ----
+#
+# 以前这个文件是手工维护的，于是每次发版它都落后一截：站点主按钮读的正是它，
+# 结果就是「包已经发到 GitHub 了，首页还指着上一个版本」。
+# 手工更新迟早会忘，所以改成从 Release 元数据 + 本地实际下载的文件算出来。
+if [ -n "${JSON:-}" ]; then
+  printf '%s' "$JSON" | python3 -c '
+import json, sys, os, hashlib
+
+rel = json.load(sys.stdin)
+tag = rel.get("tag_name", "")
+ver = tag[1:] if tag.startswith("v") else tag
+assets = {a.get("name"): a for a in rel.get("assets", [])}
+
+def sha(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+def pick(pattern_prefix, pattern_suffix, exclude=""):
+    """在当前目录找最新的匹配文件（跳过 latest 软链与排除项）"""
+    best, best_t = None, -1
+    for n in os.listdir("."):
+        if not (n.startswith(pattern_prefix) and n.endswith(pattern_suffix)):
+            continue
+        # 注意：exclude 默认是空串，而任何字符串都 startswith("")，
+        # 所以必须先判 exclude 非空 —— 否则整个匹配会被跳过，一个都选不出来。
+        if (exclude and n.startswith(exclude)) or "-latest" in n:
+            continue
+        if not os.path.isfile(n):
+            continue
+        t = os.path.getmtime(n)
+        if t > best_t:
+            best, best_t = n, t
+    return best
+
+def version_code(hap_name):
+    """从主包里的 module.json 读 versionCode，读不到就退 0"""
+    try:
+        import zipfile
+        with zipfile.ZipFile(hap_name) as z:
+            m = json.loads(z.read("module.json"))
+        return int(m.get("app", {}).get("versionCode", 0))
+    except Exception:
+        return 0
+
+out = {
+    "version": ver,
+    "versionCode": 0,
+    "date": (rel.get("published_at") or "")[:10],
+    "bundleName": "com.starpivot.xs",
+}
+
+# 一体化容器：GitHub 名是 .app.zip，本地存成 .app
+app = pick("StarPivot-", ".app")
+if app:
+    gh = app + ".zip"                      # GitHub 那边的真实资产名
+    a = assets.get(gh) or assets.get(app) or {}
+    # bundle.target 就是「下载后应该叫什么」，站点用它拼镜像地址
+    out["bundle"] = {
+        "file": gh,
+        "target": app,
+        "size": os.path.getsize(app),
+        "sha256": sha(app),
+        "url": a.get("browser_download_url", ""),
+    }
+
+main = pick("StarPivot-", ".hap")
+if main:
+    a = assets.get(main) or {}
+    out["file"] = main
+    out["size"] = os.path.getsize(main)
+    out["sha256"] = sha(main)
+    out["url"] = a.get("browser_download_url", "")
+    out["versionCode"] = version_code(main)
+
+worker = pick("worker-", ".hap")
+if worker:
+    a = assets.get(worker) or {}
+    out["worker"] = {
+        "file": worker,
+        "size": os.path.getsize(worker),
+        "sha256": sha(worker),
+        "url": a.get("browser_download_url", ""),
+    }
+
+xs = pick("XSTools-", ".hap")
+if xs:
+    a = assets.get(xs) or {}
+    out["xs"] = {
+        "name": "XS\u5de5\u5177\u7bb1",
+        "version": ver,
+        "file": xs,
+        "size": os.path.getsize(xs),
+        "sha256": sha(xs),
+        "url": a.get("browser_download_url", ""),
+        "bundleName": "com.starpivot.tools.xs",
+    }
+
+if out.get("bundle"):
+    json.dump(out, open("version.json", "w", encoding="utf-8"),
+              ensure_ascii=False, indent=2)
+    print("  version.json 已生成：" + ver)
+    # /api/mirror.json 也是手工维护的同一个毛病：站点虽然优先读 /api/latest.json，
+    # 但 mirror.json 落后会误导任何直接看它的人（包括排查问题时的我自己）。
+    # 顺手一起写，反正数据都在手上了。
+    import os as _os
+    api_dir = _os.path.join(_os.path.dirname(_os.getcwd()), "api")
+    if _os.path.isdir(api_dir):
+        mirror = {
+            "tag": tag,
+            "name": rel.get("name") or tag,
+            "published": rel.get("published_at") or "",
+            "html_url": rel.get("html_url") or "",
+            "body": rel.get("body") or "",
+            "assets": [
+                {
+                    "name": a.get("name"),
+                    "size": a.get("size"),
+                    "url": a.get("browser_download_url"),
+                }
+                for a in rel.get("assets", [])
+            ],
+        }
+        json.dump(mirror, open(_os.path.join(api_dir, "mirror.json"), "w",
+                              encoding="utf-8"), ensure_ascii=False, indent=2)
+        print("  /api/mirror.json 已同步：" + tag)
+else:
+    print("  version.json 跳过：没找到 .app 产物")
+'
+else
+  log "  version.json 跳过：本轮没拿到 Release 元数据"
+fi
+
 # ---- 5) 权限 ----
 chown -R www:www "$DEST" 2>/dev/null || true
 find "$DEST" -maxdepth 1 -type f -name '*.hap' -exec chmod 644 {} \; 2>/dev/null
