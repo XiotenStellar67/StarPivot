@@ -2432,7 +2432,7 @@ private async doBgInstall(): Promise<void> {
     const want: Want = {
       action: 'ohos.want.action.viewData',
       entities: ['entity.system.browsable'],
-      uri: 'https://hearth.shoumen.wang/'
+      uri: 'https://hearth.shoumen.wang/feedback'
     };
     context.startAbility(want).catch((error: BusinessError) => {
       console.error(`StarPivot: open Hearth failed: ${JSON.stringify(error)}`);
@@ -3792,7 +3792,7 @@ private async doBgInstall(): Promise<void> {
             Text('内部反馈、社区与项目协作入口')
               .fontSize(this.sz(11)).fontColor(this.th.muted)
               .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
-            Text('hearth.shoumen.wang')
+            Text('hearth.shoumen.wang/feedback')
               .fontSize(this.sz(10)).fontColor(this.th.accent)
               .fontFamily('monospace').maxLines(1)
           }
