@@ -1,4 +1,4 @@
-import { common, bundleManager, abilityAccessCtrl, Permissions } from '@kit.AbilityKit';
+import { common, bundleManager, abilityAccessCtrl, Permissions, Want } from '@kit.AbilityKit';
 import { KeepAlive, KeepResult } from '../common/KeepAlive';
 import { preferences } from '@kit.ArkData';
 import { pasteboard, BusinessError } from '@kit.BasicServicesKit';
@@ -2426,6 +2426,20 @@ private async doBgInstall(): Promise<void> {
     }
   }
 
+  /** 内部入口：用系统浏览器打开 Hearth，保留已登录的 Web 会话。 */
+  private openHearth(): void {
+    const context = getContext(this) as common.UIAbilityContext;
+    const want: Want = {
+      action: 'ohos.want.action.viewData',
+      entities: ['entity.system.browsable'],
+      uri: 'https://hearth.shoumen.wang/'
+    };
+    context.startAbility(want).catch((error: BusinessError) => {
+      console.error(`StarPivot: open Hearth failed: ${JSON.stringify(error)}`);
+      this.toast('请用浏览器访问 hearth.shoumen.wang');
+    });
+  }
+
   /** 防重入：页头胶囊、连接卡按钮都可能连点，避免同时开几路 hdc */
   private probing: boolean = false;
 
@@ -3764,6 +3778,39 @@ private async doBgInstall(): Promise<void> {
   @Builder HubTab() {
     Scroll(this.hubScroller) {
       Column({ space: 14 }) {
+        // ---- 内部入口：Hearth 社区 / 反馈 ----
+        Row({ space: 12 }) {
+          Text('H')
+            .width(42).height(42).borderRadius(14)
+            .backgroundColor('#E8453C')
+            .fontColor('#FFFFFF').fontSize(this.sz(21)).fontWeight(FontWeight.Bold)
+            .textAlign(TextAlign.Center).alignSelf(ItemAlign.Center)
+          Column({ space: 3 }) {
+            Text('Hearth · 内部反馈')
+              .fontSize(this.sz(15)).fontWeight(FontWeight.Bold).fontColor(this.th.text)
+              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+            Text('内部反馈、社区与项目协作入口')
+              .fontSize(this.sz(11)).fontColor(this.th.muted)
+              .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+            Text('hearth.shoumen.wang')
+              .fontSize(this.sz(10)).fontColor(this.th.accent)
+              .fontFamily('monospace').maxLines(1)
+          }
+          .alignItems(HorizontalAlign.Start).layoutWeight(1)
+          Button('打开')
+            .height(36).constraintSize({ minWidth: 64 }).fontSize(this.sz(12)).fontWeight(FontWeight.Bold)
+            .backgroundColor(this.th.accent).fontColor(this.th.onAccent).borderRadius(12)
+            .onClick(() => { this.openHearth(); })
+        }
+        .width('100%').alignItems(VerticalAlign.Center)
+        .padding(14)
+        .backgroundColor(this.th.glassCard)
+        .backgroundBlurStyle(BlurStyle.Thin, { colorMode: ThemeColorMode.DARK, adaptiveColor: AdaptiveColor.DEFAULT })
+        .borderRadius(20)
+        .border({ width: 1, color: this.th.glassEdge })
+        .shadow({ radius: 12, color: '#38000000', offsetX: 0, offsetY: 5 })
+        .onClick(() => { this.openHearth(); })
+
         // ---- 卡 1：设备通道 & HTTP 网关总控 ----
         Column({ space: 12 }) {
           Row({ space: 12 }) {
