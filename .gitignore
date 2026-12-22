@@ -26,6 +26,10 @@ release/_sign-probe/
 release/*.hap
 release/*.app
 
+# Shizuku 存根（Android）：构建目录与本地调试签名不入库
+shizuku-stub/build/
+shizuku-stub/stub-debug.keystore
+
 # hvigor 每次构建按 buildMode 生成的模块版本桩（内容含 BUILD_MODE_NAME='debug'）
 # 提交它会让 release 构建读到 debug 桩，且每次构建都产生无意义的 diff
 BuildProfile.ets

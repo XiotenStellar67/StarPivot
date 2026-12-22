@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">星枢 Shizuku 存根</string>
+    <string name="stub_note">星枢 Shizuku 兼容模块：为卓易通内的 Android 应用提供星桥兼容包名与转发能力，命令由宿主上的星枢执行。</string>
+</resources>
