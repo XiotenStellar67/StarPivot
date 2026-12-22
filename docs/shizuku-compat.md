@@ -5,8 +5,10 @@
 
 ## 保留了什么
 
-原伴星里状态卡、一键自检、连接设置、后台保活、容器 TCP 桥接与令牌转发，都已被星枢原生的
-HTTP 网关、后台 worker、局域网访问（0.0.0.0）、热点保活覆盖，不再重复维护。并入的只有星枢没有的三件：
+原伴星里状态卡、一键自检、连接设置、后台保活、容器 TCP 18791 桥接，都已被星枢原生的
+HTTP 网关、后台 worker、局域网访问（0.0.0.0）、热点保活覆盖，不再重复维护。
+原伴星的 18792 免令牌 HTTP 转发没有迁移：`starbridge` 默认改为直连星枢 18790，由使用方通过 `configure({ token })` 提供星枢令牌。
+并入的只有星枢没有的三件：
 
 | 组件 | 位置 | 说明 |
 |---|---|---|
@@ -20,13 +22,22 @@ HTTP 网关、后台 worker、局域网访问（0.0.0.0）、热点保活覆盖�
   - 「安装 / 更新」：解出 `rawfile/shizuku-stub.apk` 到应用 filesDir，以 `file://` + `ohos.want.action.viewData` 交给卓易通安装器 `com.droi.tong/.EntryAbility`。
   - 「去授权 / 更换」：DocumentViewPicker 保存 `Download/starpivot_res.json`，持久化 URI 授权；偏好统一写 `starpivot` 的 `stubResUri`。
   - 上次操作结果显示在同一卡片。
-- **确认浮层**：与「外部调用授权」同风格的全局浮层（`StubRelayOverlay`）。不管用户停在哪个 Tab 都会出现；显示待执行命令原文，只有点「允许并执行」才走 `Gateway.execMarked`（uid=2000 shell，30 秒）。点「拒绝」回写 `code=-1, err="用户拒绝"`。
+- **确认浮层**：与「外部调用授权」同风格的全局浮层（`StubRelayOverlay`）。不管用户停在哪个 Tab 都会出现；`Scroll` 里展示**完整**待执行命令（>4096 字符的请求直接拒绝；控制字符/双向覆盖符/零宽字符转义成 `<U+XXXX>` 显示，并标出字符数与行数），只有点「允许并执行」才走 `Gateway.execLocal`（强制本机 LocalHdc、uid=2000 shell、30 秒，**不会回落到 PC broker**）。点「拒绝」回写 `code=-1, err="用户拒绝"`。
 
 ## 安全边界
 
 - EntryAbility 的 `starpivot` scheme 是导出的，任何应用都能发 `starpivot://exec`；因此入口**绝不自动执行**，必须由用户在星枢前台确认。
-- 不新增令牌、不绕过 `/v1/shell` 与调用授权：命令走星枢现有 Gateway/LocalHdc；结果是 uid=2000(shell) 的权限，不是 root。
-- 回写结果文件依赖用户通过保存对话框授予的持久 URI；未授权时命令仍可执行，但不会写回执。
+- 继电器**受 `/v1/shell` 总开关约束**：`apiShell=false` 时直接回写 `code=-1` 的「/v1/shell 端点未开启」，不执行命令。
+- 继电器有逐次人工确认（等同按次授权），但**不经过 HTTP 调用授权与 AuthStore 审计记录**；如需要审计流水，后续应把确认结果记入 `AuthStore`。
+- 执行强制走手机本机 `Gateway.execLocal → LocalHdc`（uid=2000 shell），即使 `connMode=auto/pc` 且电脑 broker 在线也不会把命令发到电脑。
+- 宿主侧没有独立令牌、独立后台、独立 preferences；结果文件 URI 存在星枢自己的 `starpivot` 偏好 `stubResUri`。
+- **存根自身**仍保留原伴星行为：L2 `newProcess` 走 HTTP `/v1/shell`，endpoint 与一份星枢令牌存在 Android `SharedPreferences("stub")`（仅用于存根 app 内）；新的 `starpivot://exec` 无令牌继电器目前是逐次确认路径，尚未接到全部 binder 调用。
+- 回写结果文件依赖用户通过保存对话框授予的持久 URI（建议保持默认文件名 `starpivot_res.json` 和 Download 目录，存根按该路径轮询）；未授权时命令仍可执行，但不会写回执。
+
+## 验证状态
+
+- 已通过：Android 存根 Kotlin 重建（APK 57,830 B，sha256 `714a3fd215a4f4a2133c…75a29f`）；entry / entry_worker 调试构建（签名验证通过）；`starbridge` HAR 独立编译成功（`starbridge.har` 7,304 B）；HAP 内含 rawfile 存根与 `starpivot` scheme。
+- **未做真机验证**：合并后的安装/更新 → 卓易通安装器 → DocumentPicker 授权 → `starpivot://exec` 确认浮层 → 结果回写链路，需要手机解锁连接后按 `docs/reviews/star-pivot-merge-verify.md` 第 5 节验收。
 
 ## 协议变更（相对原伴星）
 

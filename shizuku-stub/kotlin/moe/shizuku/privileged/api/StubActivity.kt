@@ -100,17 +100,6 @@ class StubActivity : Activity() {
         })
 
         root.addView(Button(this).apply {
-            text = "推给测试客户端"
-            setOnClickListener {
-                status.text = "推送中…"
-                Thread {
-                    val r = pushToClient()
-                    runOnUiThread { status.text = r }
-                }.start()
-            }
-        })
-
-        root.addView(Button(this).apply {
             text = "测 ping"
             setOnClickListener {
                 status.text = "ping 中…"
@@ -536,22 +525,6 @@ class StubActivity : Activity() {
             sb.append("ERR ").append(t).append('\n')
         }
         return sb.toString()
-    }
-
-    /** 尝试把 binder 推进测试客户端的 provider，用来判定容器里有没有 INTERACT_ACROSS_USERS_FULL 级特权 */
-    private fun pushToClient(): String {
-        return try {
-            val extras = Bundle()
-            extras.putBinder(ClientPushExtras.BINDER_KEY, StubService(this))
-            val out = contentResolver.call(
-                Uri.parse("content://com.banxing.shizukutest.shizuku"), "sendBinder", null, extras)
-            val ok = out != null && out.getBoolean("hasBinder")
-            if (ok) "推送成功：测试客户端已收到 binder" else "推送失败：客户端没收到 binder"
-        } catch (e: SecurityException) {
-            "推送被拒（SecurityException）：缺 INTERACT_ACROSS_USERS_FULL 级特权\n" + e.message
-        } catch (e: Exception) {
-            "推送异常: " + e.javaClass.simpleName + "\n" + e.message
-        }
     }
 
     private fun runSelfTest() {

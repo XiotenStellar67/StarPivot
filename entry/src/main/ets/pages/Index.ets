@@ -299,6 +299,7 @@ struct Index {
   @StorageProp('stubRelay') @Watch('onStubRelay') stubRelay: string = '';
   @State stubAskRaw: string = '';
   @State stubAskCmd: string = '';
+  @State stubAskMeta: string = '';
   @State stubAskBusy: boolean = false;
   @State stubBusy: boolean = false;
   @State stubResUri: string = '';
@@ -2446,6 +2447,7 @@ private async doBgInstall(): Promise<void> {
     const cur: string = pending === undefined ? '' : pending;
     if (cur.length > 0 && this.stubAskRaw.length === 0) {
       this.stubAskCmd = ShizukuCompat.describe(cur);
+      this.stubAskMeta = ShizukuCompat.commandMeta(cur);
       this.stubAskRaw = cur;
     }
   }
@@ -2514,6 +2516,7 @@ private async doBgInstall(): Promise<void> {
       this.stubAskBusy = false;
       this.stubAskRaw = '';
       this.stubAskCmd = '';
+      this.stubAskMeta = '';
       AppStorage.setOrCreate<string>('stubRelay', '');
       this.stubRelay = '';
     }
@@ -5388,13 +5391,26 @@ private async doBgInstall(): Promise<void> {
         }
         .width('100%')
 
-        Text('卓易通里的兼容模块请求以 uid=2000(shell) 执行下面的命令。确认后才会执行，结果写入你授权的结果文件。')
+        Text('卓易通里的兼容模块请求经星枢本机通道、以 uid=2000(shell) 执行下面的命令（受 /v1/shell 开关约束）。确认后才会执行，结果写入你授权的结果文件。')
           .fontSize(this.sz(12)).fontColor(this.th.text).width('100%')
 
-        Text(this.stubAskCmd.length > 0 ? this.stubAskCmd : '（空命令）')
-          .fontSize(this.sz(11.5)).fontFamily('monospace').fontColor(this.th.text)
-          .padding(12).backgroundColor(this.th.glassCard2).borderRadius(12)
-          .width('100%').maxLines(8).textOverflow({ overflow: TextOverflow.Ellipsis })
+        if (this.stubAskMeta.length > 0) {
+          Text(this.stubAskMeta)
+            .fontSize(this.sz(10.5)).fontColor(this.th.muted).width('100%')
+        }
+
+        Scroll() {
+          Text(this.stubAskCmd.length > 0 ? this.stubAskCmd : '（空命令）')
+            .fontSize(this.sz(11.5)).fontFamily('monospace').fontColor(this.th.text)
+            .width('100%')
+        }
+        .width('100%')
+        .constraintSize({ maxHeight: 180 })
+        .padding(12)
+        .backgroundColor(this.th.glassCard2)
+        .borderRadius(12)
+        .scrollBar(BarState.Auto)
+        .edgeEffect(EdgeEffect.Spring)
 
         Row({ space: 10 }) {
           Button(this.stubAskBusy ? '处理中…' : '拒绝')

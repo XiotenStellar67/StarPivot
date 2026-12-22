@@ -127,7 +127,11 @@ export class Bridge {
   private static async request(path: string, method: http.RequestMethod,
                                body: string, readTimeout: number): Promise<HttpResult> {
     const first: HttpResult = await Bridge.enqueue(path, method, body, readTimeout);
-    if (first.ok || first.errorCode !== BridgeErrorCode.STARPIVOT_DOWN) {
+    // [SP-SHIZUKU-RELAY] 只自动重试只读/幂等请求；/v1/shell 这类可能有副作用的调用
+    // 在响应丢失时重放会重复执行，必须交给调用方决定是否重试。
+    const idempotent: boolean = method === http.RequestMethod.GET || path === '/v1/ping' ||
+      path === '/v1/capabilities';
+    if (!idempotent || first.ok || first.errorCode !== BridgeErrorCode.STARPIVOT_DOWN) {
       return first;
     }
     // 星枢偶尔卡住，隔一会儿重试一次（只重试连接类失败）

@@ -79,11 +79,9 @@ class StubProvider : ContentProvider() {
 
         /**
          * 白名单只在“同签名”前提下才可能生效（manifest 是 signature 权限）。
-         * com.banxing.shizukutest 用于实验：如要让它真正取到 binder，必须与存根用同一 keystore 签名。
          */
         private val TRUSTED_CALLERS = setOf(
-            "moe.shizuku.privileged.api",
-            "com.banxing.shizukutest"
+            "moe.shizuku.privileged.api"
         )
     }
 }

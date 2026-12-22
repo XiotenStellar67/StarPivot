@@ -13,8 +13,8 @@ import moe.shizuku.server.IRemoteProcess
 /**
  * L2 骨架：扮演 Shizuku 管理器侧的 IShizukuService binder。
  *
- * 已接上的能力：getVersion / getUid / checkPermission / checkSelfPermission。
- * 明确不装的：newProcess 返回 null（IRemoteProcess 的流式接口要跨 binder 传 fd，未实现），
+ * 已接上的能力：getVersion / getUid / checkPermission / checkSelfPermission，
+ * 以及缓冲式 newProcess（RemoteProcess 管道，非流式、stdin 丢弃、32 KB 上限）。
  * BinderWrapper/transactRemote 类调用一律没有真实语义。
  */
 class StubService(c: Context) : IShizukuService.Stub() {

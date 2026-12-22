@@ -261,6 +261,23 @@ export class Gateway {
       }
       Gateway.modDropToLocal();
     }
+    return await Gateway.execLocalInner(cmd, timeout, endMark);
+  }
+
+  /**
+   * [SP-SHIZUKU-RELAY] 强制只走手机本机 LocalHdc，不解析/不回落到 PC broker。
+   *
+   * 供 Shizuku 兼容继电器等对用户承诺「在手机本机以 uid=2000(shell) 执行」的调用方；
+   * 自动补随机哨兵并截断，语义与 exec() 的本机分支一致。
+   */
+  static async execLocal(cmd: string, timeout: number = 20000): Promise<ExecResult> {
+    Gateway.active = 'local';
+    Gateway.pcOk = false;
+    Gateway.checkedAt = Date.now();
+    return await Gateway.execLocalInner(cmd, timeout, '');
+  }
+
+  private static async execLocalInner(cmd: string, timeout: number, endMark: string): Promise<ExecResult> {
     // [SP-FIX-RAND-MARK] 自动哨兵每次随机：固定串一旦出现在命令输出里
     // （读文件、hilog、shell 回显都会），indexOf 就会在那里腰斩。
     // 调用方自带 endMark 的保持原样，不动它的语义。

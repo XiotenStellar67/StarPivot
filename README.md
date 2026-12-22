@@ -106,7 +106,7 @@ XS工具箱 是一个纯客户端：只有一个 `ohos.permission.INTERNET`，�
 
 - **Android 存根**（`shizuku-stub/`，Kotlin，包名仍占用 `moe.shizuku.privileged.api`）：在卓易通容器里提供 L1 包名兼容与 L2 本地 binder 骨架；预编译 APK 内嵌在 `entry/src/main/resources/rawfile/shizuku-stub.apk`。
 - **星桥 SDK**（`starbridge/`，`@starpivot/starbridge`）：Shizuku 形状的 ArkTS API，内部是星枢 HTTP 网关薄封装。
-- **宿主安装与回传**：星枢「中枢 → 网络与安全」卡片里提供「Shizuku 兼容模块 · 安装 / 更新」与结果文件授权；存根发来的 `starpivot://exec` 请求必须由用户在星枢前台的确认浮层点「允许并执行」后，才通过星枢 Gateway 执行并回写结果。没有第二套令牌、偏好或后台。
+- **宿主安装与回传**：星枢「中枢 → 网络与安全」卡片里提供「Shizuku 兼容模块 · 安装 / 更新」与结果文件授权；存根发来的 `starpivot://exec` 请求必须由用户在星枢前台的确认浮层点「允许并执行」后，才通过星枢本机通道 `Gateway.execLocal` 执行（受 `/v1/shell` 开关约束，不会落到 PC broker）并回写结果。宿主侧没有第二套令牌、偏好或后台。
 
 详见 [`docs/shizuku-compat.md`](docs/shizuku-compat.md) 与 [`shizuku-stub/README.md`](shizuku-stub/README.md)。
 
