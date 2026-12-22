@@ -1,0 +1,7 @@
+{
+  "module": {
+    "name": "starbridge",
+    "type": "har",
+    "deviceTypes": ["default", "phone", "tablet"]
+  }
+}
