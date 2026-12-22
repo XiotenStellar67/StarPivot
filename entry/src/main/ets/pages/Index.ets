@@ -19,6 +19,7 @@ import { InstallProgress, WorkerManifest } from '../common/WorkerInstaller';
 import { display, window } from '@kit.ArkUI';
 // [SP-AUTH] 调用授权：分组元信息、授权表、待确认队列
 import { AuthStore, CapMeta, Grant, PendingReq, AuditItem, TTL_OPTIONS, TtlOption, allCaps } from 'starpivot_common';
+import { ShizukuCompat, StubPickResult } from '../common/ShizukuCompat';
 
 interface FileItem {
   name: string;
@@ -294,6 +295,15 @@ struct Index {
   @State diagOn: boolean = false;
   @State pageAlpha: number = 1;
 
+  // ---------- Shizuku 兼容（存根安装 / 执行回传） ----------
+  @StorageProp('stubRelay') @Watch('onStubRelay') stubRelay: string = '';
+  @State stubAskRaw: string = '';
+  @State stubAskCmd: string = '';
+  @State stubAskBusy: boolean = false;
+  @State stubBusy: boolean = false;
+  @State stubResUri: string = '';
+  @State stubMsg: string = '';
+
   @State processes: ProcessItem[] = [];
   @State procBusy: boolean = false;
   @State procFilter: string = '';
@@ -510,6 +520,7 @@ struct Index {
       this.animOn = store.getSync('uiAnim', true) as boolean;
       this.diagOn = store.getSync('uiDiag', false) as boolean;
       this.hdcManual = '' + (store.getSync('hdcManualPort', 0) as number);
+      this.stubResUri = store.getSync('stubResUri', '') as string;
       this.th = buildThemePalette(this.bgIdx, this.accIdx, this.fontScaleOf(this.fontStep));
     } catch (e) {
     }
@@ -520,6 +531,7 @@ struct Index {
     this.loadVer();
     this.syncChrome();
     this.checkBroker();
+    this.pullStubRelay();
   }
 
   aboutToDisappear(): void {
@@ -2426,6 +2438,87 @@ private async doBgInstall(): Promise<void> {
     }
   }
 
+
+  // ---------- Shizuku 兼容：存根安装 / 结果文件授权 / 执行回传确认 ----------
+
+  private pullStubRelay(): void {
+    const pending: string | undefined = AppStorage.get<string>('stubRelay');
+    const cur: string = pending === undefined ? '' : pending;
+    if (cur.length > 0 && this.stubAskRaw.length === 0) {
+      this.stubAskCmd = ShizukuCompat.describe(cur);
+      this.stubAskRaw = cur;
+    }
+  }
+
+  private onStubRelay(): void {
+    this.pullStubRelay();
+  }
+
+  private async installShizukuStub(): Promise<void> {
+    if (this.stubBusy) {
+      return;
+    }
+    this.stubBusy = true;
+    try {
+      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const msg: string = await ShizukuCompat.installStub(ctx);
+      this.stubMsg = msg;
+      this.log(msg);
+      this.toast(msg);
+    } catch (e) {
+      this.stubMsg = '调起安装器失败：' + JSON.stringify(e);
+      this.toast(this.stubMsg);
+    } finally {
+      this.stubBusy = false;
+    }
+  }
+
+  private async pickStubResult(): Promise<void> {
+    if (this.stubBusy) {
+      return;
+    }
+    this.stubBusy = true;
+    try {
+      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const r: StubPickResult = await ShizukuCompat.pickResultFile(ctx);
+      this.stubMsg = r.msg;
+      if (r.ok) {
+        this.stubResUri = r.uri;
+      }
+      this.log(r.msg);
+      this.toast(r.msg);
+    } catch (e) {
+      this.stubMsg = '授权失败：' + JSON.stringify(e);
+      this.toast(this.stubMsg);
+    } finally {
+      this.stubBusy = false;
+    }
+  }
+
+  private async answerStubRelay(approve: boolean): Promise<void> {
+    if (this.stubAskRaw.length === 0 || this.stubAskBusy) {
+      return;
+    }
+    this.stubAskBusy = true;
+    const raw: string = this.stubAskRaw;
+    try {
+      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const msg: string = await ShizukuCompat.answerRelay(ctx, raw, approve);
+      this.stubMsg = msg;
+      this.log(msg);
+      this.toast(msg);
+    } catch (e) {
+      this.stubMsg = '执行请求处理失败：' + JSON.stringify(e);
+      this.toast(this.stubMsg);
+    } finally {
+      this.stubAskBusy = false;
+      this.stubAskRaw = '';
+      this.stubAskCmd = '';
+      AppStorage.setOrCreate<string>('stubRelay', '');
+      this.stubRelay = '';
+    }
+  }
+
   /** 内部入口：用系统浏览器打开 Hearth，保留已登录的 Web 会话。 */
   private openHearth(): void {
     const context = getContext(this) as common.UIAbilityContext;
@@ -4262,6 +4355,43 @@ private async doBgInstall(): Promise<void> {
           }
           .width('100%')
 
+          Divider().color(this.th.glassEdge)
+
+          // [SP-SHIZUKU-COMPAT] 卓易通里的 Shizuku 兼容模块：存根由星枢自带资源安装，
+          // 结果文件授权与网关配置同存 starpivot 偏好；页面不再另起一套「伴星」界面。
+          Row({ space: 10 }) {
+            Column({ space: 2 }) {
+              Text('Shizuku 兼容模块').fontSize(this.sz(13)).fontColor(this.th.text)
+              Text('让卓易通内的 Android 应用按 Shizuku 接口调用星枢')
+                .fontSize(this.sz(11)).fontColor(this.th.muted).maxLines(2)
+            }
+            .alignItems(HorizontalAlign.Start).layoutWeight(1)
+            Button(this.stubBusy ? '处理中…' : '安装 / 更新')
+              .height(34).constraintSize({ minWidth: 78 }).fontSize(this.sz(12)).fontWeight(FontWeight.Bold)
+              .backgroundColor(this.th.glassCard2).fontColor(this.th.text).borderRadius(12)
+              .border({ width: 1, color: this.th.glassEdge })
+              .enabled(!this.stubBusy)
+              .onClick(() => { this.installShizukuStub(); })
+          }
+          .width('100%')
+
+          Row({ space: 8 }) {
+            Text(this.stubResUri.length > 0 ? '执行结果将回写到已授权文件' : '还未授权执行结果文件')
+              .fontSize(this.sz(11)).fontColor(this.stubResUri.length > 0 ? this.th.muted : this.th.accent)
+              .layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+            Text(this.stubResUri.length > 0 ? '更换 ›' : '去授权 ›')
+              .fontSize(this.sz(11)).fontWeight(FontWeight.Bold).fontColor(this.th.accent)
+              .padding({ left: 8, right: 2, top: 4, bottom: 4 })
+              .onClick(() => { this.pickStubResult(); })
+          }
+          .width('100%')
+
+          if (this.stubMsg.length > 0) {
+            Text(this.stubMsg)
+              .fontSize(this.sz(11)).fontColor(this.th.muted).width('100%').maxLines(2)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+
           Row({ space: 10 }) {
             Column({ space: 2 }) {
               Text('/v1/shell').fontSize(this.sz(13)).fontColor(this.th.text).fontFamily('monospace')
@@ -5231,6 +5361,78 @@ private async doBgInstall(): Promise<void> {
     .zIndex(90)
   }
 
+  /**
+   * [SP-SHIZUKU-RELAY] 存根请求执行命令的全局确认浮层。
+   *
+   * starpivot://exec 来自 exported EntryAbility，任何应用都能发 —— 所以绝不能
+   * 收到就执行。这里与外部调用授权一个标准：把命令原样摆给用户看，点「允许并执行」
+   * 才走 Gateway（uid 2000），否则回写一条拒绝结果；不点不执行。
+   */
+  @Builder StubRelayOverlay() {
+    Stack() {
+      Column()
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#B3000000')
+
+      Column({ space: 12 }) {
+        Row({ space: 8 }) {
+          Row().width(6).height(6).borderRadius(3)
+            .backgroundColor(this.th.accent)
+          Text('Shizuku 兼容模块请求执行命令')
+            .fontSize(this.sz(11)).fontColor(this.th.muted).layoutWeight(1)
+          Text('每次确认')
+            .fontSize(this.sz(10)).fontColor('#FF7A6B')
+            .padding({ left: 8, right: 8, top: 2, bottom: 2 })
+            .backgroundColor('#33FF7A6B').borderRadius(8)
+        }
+        .width('100%')
+
+        Text('卓易通里的兼容模块请求以 uid=2000(shell) 执行下面的命令。确认后才会执行，结果写入你授权的结果文件。')
+          .fontSize(this.sz(12)).fontColor(this.th.text).width('100%')
+
+        Text(this.stubAskCmd.length > 0 ? this.stubAskCmd : '（空命令）')
+          .fontSize(this.sz(11.5)).fontFamily('monospace').fontColor(this.th.text)
+          .padding(12).backgroundColor(this.th.glassCard2).borderRadius(12)
+          .width('100%').maxLines(8).textOverflow({ overflow: TextOverflow.Ellipsis })
+
+        Row({ space: 10 }) {
+          Button(this.stubAskBusy ? '处理中…' : '拒绝')
+            .height(40).layoutWeight(1)
+            .fontSize(this.sz(13)).fontColor(this.th.text)
+            .backgroundColor(this.th.glassCard2)
+            .border({ width: 1, color: this.th.glassEdge })
+            .borderRadius(14)
+            .enabled(!this.stubAskBusy)
+            .onClick(() => {
+              this.answerStubRelay(false);
+            })
+          Button('允许并执行')
+            .height(40).layoutWeight(1)
+            .fontSize(this.sz(13)).fontWeight(FontWeight.Bold)
+            .fontColor(this.th.onAccent)
+            .backgroundColor(this.th.accent)
+            .borderRadius(14)
+            .enabled(!this.stubAskBusy)
+            .onClick(() => {
+              this.answerStubRelay(true);
+            })
+        }
+        .width('100%')
+      }
+      .width('92%')
+      .constraintSize({ maxWidth: 430 })
+      .padding(16)
+      .backgroundColor(this.th.glassCard)
+      .borderRadius(20)
+      .border({ width: 1, color: this.th.accent })
+      .shadow({ radius: 16, color: '#40000000', offsetX: 0, offsetY: 6 })
+    }
+    .width('100%')
+    .height('100%')
+    .zIndex(91)
+  }
+
   @Builder AuthTab() {
     Scroll(this.authScroller) {
       Column({ space: 14 }) {
@@ -5801,6 +6003,10 @@ private async doBgInstall(): Promise<void> {
       // 这里只保证「请求来了，人一定看得见」。
       if (this.authAsk !== null) {
         this.AuthGlobalOverlay()
+      }
+
+      if (this.stubAskRaw.length > 0) {
+        this.StubRelayOverlay()
       }
     }
     .width('100%')

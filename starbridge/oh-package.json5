@@ -1,0 +1,9 @@
+{
+  "name": "@starpivot/starbridge",
+  "version": "0.2.0",
+  "description": "星桥：Shizuku 形状的 ArkTS API，薄封装 StarPivot 本地 HTTP 网关",
+  "main": "Index.ets",
+  "author": "",
+  "license": "Apache-2.0",
+  "dependencies": {}
+}

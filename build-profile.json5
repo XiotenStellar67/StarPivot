@@ -28,6 +28,11 @@
       "name": "starpivot_common",
       "srcPath": "./starpivot_common"
     },
+    // 星桥 SDK（HAR）：Shizuku 形状的 ArkTS 薄封装，供第三方鸿蒙应用按需引入
+    {
+      "name": "starbridge",
+      "srcPath": "./starbridge"
+    },
     {
       "name": "entry",
       "srcPath": "./entry",
