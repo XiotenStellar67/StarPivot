@@ -36,8 +36,15 @@ HTTP 网关、后台 worker、局域网访问（0.0.0.0）、热点保活覆盖�
 
 ## 验证状态
 
-- 已通过：Android 存根 Kotlin 重建（APK 57,830 B，sha256 `714a3fd215a4f4a2133c…75a29f`）；entry / entry_worker 调试构建（签名验证通过）；`starbridge` HAR 独立编译成功（`starbridge.har` 7,304 B）；HAP 内含 rawfile 存根与 `starpivot` scheme。
-- **未做真机验证**：合并后的安装/更新 → 卓易通安装器 → DocumentPicker 授权 → `starpivot://exec` 确认浮层 → 结果回写链路，需要手机解锁连接后按 `docs/reviews/star-pivot-merge-verify.md` 第 5 节验收。
+- 已通过（静态/构建）：Android 存根 Kotlin 重建（APK 57,830 B，sha256 `714a3fd215a4f4a2133c…75a29f`）；entry / entry_worker 调试构建（签名验证通过）；`starbridge` HAR 独立编译成功（`starbridge.har` 7,304 B）；HAP 内含 rawfile 存根与 `starpivot` scheme。
+- 已通过（2026-12-22 真机 `com.banxing.companion` 1.2.7.43 调试包，`hdc` 安装）：
+  - `install -r` 安装 entry + worker 成功，启动正常；
+  - 「安装 / 更新」拉起卓易通安装器，覆盖安装新版存根成功（显示「星枢 Shizuku 存根」）；
+  - DocumentViewPicker 授权 `Download/starpivot_res.json` 成功（`persistPermission` 需要 `ohos.permission.FILE_ACCESS_PERSIST`，已补入 `module.json5`）；
+  - `starpivot://exec?cmd=id&id=...` 到达宿主，全局确认浮层显示完整命令与字符/行数；
+  - `/v1/shell` 关闭时点「允许并执行」：拒绝执行，回写 `code=-1`、`err=/v1/shell 端点未开启…`；
+  - 开启 `/v1/shell` 后点「允许并执行」：经 `Gateway.execLocal` 执行并成功回写结果文件（实测写入 `id=verify_on3`、`code=-1`、`err=命令执行超时`）。
+- **尚未通过的正路径**：真机上 `id` 经 `Gateway.execLocal` 会超时（结果文件 `err:"命令执行超时"`）。日志显示 LocalHdc 在 `auth 回复 state=3 text=STARPIVOT-PAD…` 后可能长时间等待鉴权/连接不稳定，重连后偶发成功执行健康检查命令但后续命令无回包——这是星枢现有 LocalHdc 与 hdcd 鉴权/连接稳定性的问题（与 issue #5 同域），不是确认浮层或继电器绕过了开关。`uid=2000` 的成功回传结果尚未在合并版上取得，需先解决 LocalHdc 连接稳定性后复测。
 
 ## 协议变更（相对原伴星）
 
