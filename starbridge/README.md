@@ -20,6 +20,10 @@ Shizuku 形状的 ArkTS API（HAR），内部是对星枢本地 HTTP 网关（`1
       const out: string = await p.getStdout();
     }
 
+## 许可
+
+MIT（与星枢一致），随仓库根目录 [LICENSE](../LICENSE) 发布。
+
 ## 边界
 
 - 不支持 ShizukuBinderWrapper、transactRemote、容器内 Android 系统服务代理

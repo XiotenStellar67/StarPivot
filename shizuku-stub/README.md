@@ -40,4 +40,5 @@
 
 - 跨应用投递 binder 需要 `INTERACT_ACROSS_USERS_FULL` 级特权；卓易通 1.0.10.93 下实测被拒。
 - 与真 Shizuku 包名冲突，不能共存。
-- AIDL 来自 [RikkaApps/Shizuku-API](https://github.com/RikkaApps/Shizuku-API)（Apache-2.0）。
+- 本目录代码随星枢以 **MIT** 发布。
+- `aidl/moe/shizuku/server/*.aidl` 派生自 [RikkaApps/Shizuku-API](https://github.com/RikkaApps/Shizuku-API)（**MIT**，Copyright (c) 2021 RikkaW）；许可全文与归属见仓库根目录 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)。

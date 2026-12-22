@@ -373,6 +373,10 @@ MIT，见 [LICENSE](LICENSE)。
 第三方组件：仅使用 HarmonyOS 系统 Kit（ArkUI / NetworkKit / CoreFileKit / ArkData / CryptoArchitectureKit 等），
 无外部 npm / ohpm 运行时依赖。`pc-broker` 仅使用 Node.js 内置模块。
 
+并入的 `shizuku-stub/` 中，AIDL 接口派生自 RikkaApps/Shizuku-API（MIT，Copyright (c) 2021 RikkaW），
+完整的第三方许可与版权声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+`starbridge/` 与本次新增宿主代码随星枢以 MIT 贡献。
+
 ---
 
 *作者：天狼星蚀（GitHub: [XiotenStellar67](https://github.com/XiotenStellar67)）*
