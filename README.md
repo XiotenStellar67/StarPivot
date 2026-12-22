@@ -100,6 +100,16 @@ XS工具箱 是一个纯客户端：只有一个 `ohos.permission.INTERNET`，�
 不符合 HarmonyOS「全小写」的命名规范。本仓库**不改其源码**；如你要自己发布，建议把该工程包名改为全小写
 （如 `com.stpvt.tools.xs`）后重新签名，否则部分工具链/商店校验会报警告。
 
+### Shizuku 兼容模块（原「伴星」并入）
+
+从 Android / Shizuku 迁过来的代码想少改几行，用这套兼容层，全部随星枢一体提供：
+
+- **Android 存根**（`shizuku-stub/`，Kotlin，包名仍占用 `moe.shizuku.privileged.api`）：在卓易通容器里提供 L1 包名兼容与 L2 本地 binder 骨架；预编译 APK 内嵌在 `entry/src/main/resources/rawfile/shizuku-stub.apk`。
+- **星桥 SDK**（`starbridge/`，`@starpivot/starbridge`）：Shizuku 形状的 ArkTS API，内部是星枢 HTTP 网关薄封装。
+- **宿主安装与回传**：星枢「中枢 → 网络与安全」卡片里提供「Shizuku 兼容模块 · 安装 / 更新」与结果文件授权；存根发来的 `starpivot://exec` 请求必须由用户在星枢前台的确认浮层点「允许并执行」后，才通过星枢本机通道 `Gateway.execLocal` 执行（受 `/v1/shell` 开关约束，不会落到 PC broker）并回写结果。宿主侧没有第二套令牌、偏好或后台。
+
+详见 [`docs/shizuku-compat.md`](docs/shizuku-compat.md) 与 [`shizuku-stub/README.md`](shizuku-stub/README.md)。
+
 **本地 HTTP 网关**：默认关闭，需在「接口」页手动打开；默认监听 `127.0.0.1:18790`（可在「接口」页开启「允许局域网/容器访问」切换为 `0.0.0.0`，preferences 键 `listenAll`，切换后需重启网关生效），除 `/v1/ping` 和 `OPTIONS` 外全部要求请求头 `X-StarPivot-Token`。
 令牌首次启动随机生成并持久化，可在「接口」页一键复制。
 
@@ -284,6 +294,8 @@ node broker.js          # 监听 127.0.0.1:18791
 ├─ release/                  发行签名脚本（sign-release.ps1；.hap 发布包见 GitHub Releases 附件）
 ├─ docs/                     文档（快速开始 / 开发者接口文档 / 后台运行 / 签名指引 / FAQ / 发行说明等）
 ├─ XS工具箱/                 配套客户端源码（独立工程，需单独构建；包名 com.starpivot.tools.xs，非规范全小写）
+├─ shizuku-stub/             Shizuku 兼容模块（Android 存根源码，Kotlin）
+├─ starbridge/               星桥 SDK（HAR，Shizuku 形状的 ArkTS API）
 ├─ build.ps1                 构建脚本（-Release 出发行包）
 ├─ XS-UI-设计规格文档.md      配色、字号、间距规范
 ├─ README.md / CHANGELOG.md / SECURITY.md / LICENSE
@@ -360,6 +372,10 @@ MIT，见 [LICENSE](LICENSE)。
 
 第三方组件：仅使用 HarmonyOS 系统 Kit（ArkUI / NetworkKit / CoreFileKit / ArkData / CryptoArchitectureKit 等），
 无外部 npm / ohpm 运行时依赖。`pc-broker` 仅使用 Node.js 内置模块。
+
+并入的 `shizuku-stub/` 中，AIDL 接口派生自 RikkaApps/Shizuku-API（MIT，Copyright (c) 2021 RikkaW），
+完整的第三方许可与版权声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+`starbridge/` 与本次新增宿主代码随星枢以 MIT 贡献。
 
 ---
 

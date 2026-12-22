@@ -21,6 +21,10 @@
       // 1.2.2 起：后台保活走系统长时任务，这是长时任务的必备权限（normal 级，系统直接授予）
       {
         "name": "ohos.permission.KEEP_BACKGROUND_RUNNING"
+      },
+      // [SP-SHIZUKU-RELAY] 结果文件授权需要持久化（DocumentViewPicker persistPermission）
+      {
+        "name": "ohos.permission.FILE_ACCESS_PERSIST"
       }
       // [ACL-FIX] 移除 APPROXIMATELY_LOCATION / LOCATION。
       // 1.2.7.17 起 KeepAlive 已不再使用 location 长时任务，代码里也不读位置。
@@ -54,6 +58,16 @@
             ],
             "actions": [
               "action.system.home"
+            ]
+          },
+          // [SP-SHIZUKU-RELAY] 卓易通里的 Shizuku 兼容存根发来的执行请求。
+          // 只接收意图，是否执行由星枢界面上的确认浮层决定，不走隐式后台执行。
+          {
+            "actions": [
+              "ohos.want.action.viewData"
+            ],
+            "uris": [
+              { "scheme": "starpivot" }
             ]
           }
         ]
