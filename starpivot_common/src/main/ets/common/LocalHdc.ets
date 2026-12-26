@@ -490,6 +490,8 @@ export class LocalHdc {
   private static rx: Uint8Array = new Uint8Array(0);
   private static rxLen: number = 0;
   private static alive: boolean = false;
+  /** [SP-LH-AUTH] 是否已通过 hdcd 鉴权；只有 authed=true 的 socket 才允许发 shell 命令 */
+  private static authed: boolean = false;
   private static chn: number = 0;
   private static lock: Promise<void> = Promise.resolve();
   static lastError: string = '';
@@ -1114,7 +1116,22 @@ export class LocalHdc {
       LocalHdc.alive = true;
     }
     lu('端口 ' + String(LocalHdc.port) + ' 已通过 hello 验证，开始鉴权');
-    return await LocalHdc.authFlow();
+    // [SP-LH-AUTH] 鉴权失败/超时必须释放 socket 并清掉 alive；
+    // 旧实现直接 return false，adoptAndProbe 留下的 alive=true 会让下一次 exec
+    // 误判「已连接」，在未鉴权的 socket 上发命令并静默超时（issue #7）。
+    let ok: boolean = false;
+    try {
+      ok = await LocalHdc.authFlow();
+    } catch (e) {
+      LocalHdc.close();
+      throw new Error((e as Error).message);
+    }
+    if (!ok) {
+      LocalHdc.close();
+      return false;
+    }
+    LocalHdc.authed = true;
+    return true;
   }
 
   /** hello 探测：发 hello 帧并等第一帧；能收到 hdcd 的握手横幅才算这个端口上是 hdcd */
@@ -1170,6 +1187,7 @@ export class LocalHdc {
     }
     let nonce: string = '';
     let sawUnauth: boolean = false;
+    let sawState3: boolean = false;
     const endA: number = Date.now() + 40000;
     while (Date.now() < endA) {
       if (mySeq !== LocalHdc.abortSeq) {
@@ -1193,6 +1211,13 @@ export class LocalHdc {
         nonce = txt;
         break;
       }
+      // [SP-LH-AUTH] state=3 是 hdcd 的首个握手/等待用户确认阶段：不当作失败，
+      // 继续等待用户点「始终允许」后设备回 state=2 nonce；超时后由 connectInner 统一 close。
+      if (st === 3 && !sawState3) {
+        sawState3 = true;
+        LocalHdc.phase = '等待设备授权（如设备弹窗请点「始终允许」）';
+        lu('收到 state=3，等待设备授权/下一握手帧');
+      }
       if (txt.indexOf('unauthor') >= 0 || txt.indexOf('E000002') >= 0) {
         sawUnauth = true;
         LocalHdc.lastError = '等待设备授权：请在平板的授权弹窗上点「始终允许」';
@@ -1204,8 +1229,8 @@ export class LocalHdc {
       }
     }
     if (nonce.length === 0) {
-      LocalHdc.lastError = sawUnauth
-        ? '等待设备授权超时：请在平板的授权弹窗上点「始终允许」后重试'
+      LocalHdc.lastError = (sawUnauth || sawState3)
+        ? '等待设备授权超时：请在设备弹窗/通知上点「始终允许」后重试'
         : '未拿到 nonce：设备未返回鉴权挑战';
       return false;
     }
@@ -1305,7 +1330,8 @@ export class LocalHdc {
     return changed;
   }
   static isAlive(): boolean {
-    return LocalHdc.alive && LocalHdc.tcp !== null;
+    // [SP-LH-AUTH] 只有走完 hello + state3→state2→SUCCESS 的会话才算活着
+    return LocalHdc.alive && LocalHdc.authed && LocalHdc.tcp !== null;
   }
 
   static close(): void {
@@ -1318,6 +1344,7 @@ export class LocalHdc {
     }
     LocalHdc.tcp = null;
     LocalHdc.alive = false;
+    LocalHdc.authed = false;
     LocalHdc.resetRx();
   }
 
@@ -1408,8 +1435,11 @@ export class LocalHdc {
     }
   }
 
-  /** 在已鉴权连接上执行一条 shell 命令；endMark 非空时收到该标记立即结束，不必空等 */
-  static async rawExec(cmd: string, timeout: number, endMark: string = '', seq: number = -1): Promise<string> {
+  /** 在已鉴权连接上执行一条 shell 命令；必须带结束标记，收到该标记才返回 */
+  static async rawExec(cmd: string, timeout: number, endMark: string, seq: number = -1): Promise<string> {
+    if (endMark.length === 0) {
+      throw new Error('rawExec 需要显式结束标记（由 exec 自动补齐）');
+    }
     const mySeq: number = seq >= 0 ? seq : LocalHdc.abortSeq;
     LocalHdc.chn++;
     if (LocalHdc.chn > 1000000) {
@@ -1419,70 +1449,50 @@ export class LocalHdc {
     await LocalHdc.send(buildFrame(1001, encodeUtf8(cmd), chn));
     const parts: string[] = [];
     const end: number = Date.now() + timeout;
-    let idleMs: number = 0;
-    // [SP-FIX-HALFDEAD-V3] 业务帧静默用「最后一次业务帧时间戳」衡量，而不是累加空转窗口。
-    // V2 用 silentMs += 只在 readFrame 返回 null 时累加，但心跳帧很密时不会走到那条分支，
-    // silentMs 永远停在 0 —— 恰好是最典型的僵尸会话（只来心跳、不来业务帧）判不出来。
-    // 改为记 lastBizAt，每次循环用 Date.now() - lastBizAt 得到真实静默时长。
+    // [SP-LH-MARK-ALL] 所有命令都有显式 endMark：空闲不再是「成功收尾」的理由。
+    // 只有命中本通道的结束标记才返回成功；断连/总超时都按失败处理，绝不返回半截输出。
     let lastBizAt: number = Date.now();
     let frames: number = 0;
     let rawBytes: number = 0;
     let tail: string = '';
     let hitMark: boolean = false;
-    // 小输出用短空闲窗口，避免每条命令都白等 2.5 秒；大输出放宽，防止截断
+    let droppedFrames: number = 0;
     while (Date.now() < end) {
       if (mySeq !== LocalHdc.abortSeq) {
         throw new Error('hdcd 请求已中止');
       }
-      // [SP-FIX-HALFDEAD-V4] 判死检查必须放在循环顶部、readFrame 之前。
-      //
-      // V3 的问题是：判死分支嵌在 `if (rep === null)` 里。僵尸会话的典型表现是"心跳帧很密，
-      // 业务帧永远不来"——这时 readFrame 每次都能拿到一个心跳帧，rep 不为 null，
-      // 于是永远走不进那个分支，判死形同虚设。
-      // 放到循环顶部后，无论上一轮收到的是业务帧、心跳帧还是空，每轮都会用真实时间戳判定一次。
       const silentTop: number = Date.now() - lastBizAt;
-      if (frames === 0 && silentTop >= LocalHdc.halfDeadMs(cmd, endMark.length > 0)) {
-        lu((endMark.length > 0 ? 'endMark' : '裸') + '命令静默 ' + String(silentTop) +
-          'ms 一帧未收，判会话半死，主动断开重连');
+      if (frames === 0 && silentTop >= LocalHdc.halfDeadMs(cmd, true)) {
+        lu('命令静默 ' + String(silentTop) + 'ms 一帧未收，判会话半死，主动断开重连');
         LocalHdc.close();
         throw new Error('hdcd 会话无响应，已断开');
       }
-      const rep: TcpReply | null = await LocalHdc.readFrame(endMark.length > 0 ? 150 : 250);
+      const rep: TcpReply | null = await LocalHdc.readFrame(150);
       if (mySeq !== LocalHdc.abortSeq) {
         throw new Error('hdcd 请求已中止');
       }
-      const idleLimit: number = parts.length > 64 ? 2500 : 700;
       if (rep === null) {
         if (!LocalHdc.alive) {
-          if (parts.length === 0) {
-            throw new Error('hdcd 连接已断开');
-          }
-          break;
-        }
-        idleMs += endMark.length > 0 ? 150 : 250;
-        // [DSH-FIX-P04] 传入 endMark 时禁止 idleLimit 早退，必须等待 endMark 命中、断连或总超时
-        if (endMark.length === 0 && parts.length > 0 && idleMs >= idleLimit) {
-          break;
-        }
-        // 判死逻辑已移到循环顶部（SP-FIX-HALFDEAD-V4），这里不再重复判定。
-        if (idleMs >= timeout) {
-          break;
+          // [SP-LH-NO-PARTIAL] 旧实现 frames>0 时 break 后会把半截输出当成功返回；
+          // 现在一律抛「已断开」，由 exec() 统一处理重连/报错，绝不成功返回不完整输出。
+          throw new Error(frames === 0 ? 'hdcd 连接已断开' : 'hdcd 连接已断开（输出不完整）');
         }
         continue;
       }
-      if (rep.chn > 0 && rep.chn !== chn) {
-        // 丢弃旧 channel 残留帧，防止串话
+      if (rep.chn !== chn) {
+        // [SP-LH-CHANNEL] 严格通道归属：只接受本条命令的 channel。
+        // chn=0 是设备控制/心跳帧，旧实现放行 rep.chn==0 可能把控制文本拼进短命令输出（issue #5）；
+        // 现在所有非本通道帧一律丢弃。
+        droppedFrames++;
         continue;
       }
-      idleMs = 0;
-      // 心跳/控制帧不算业务帧，也不清空 silentMs —— 见 SP-FIX-HALFDEAD-V2 说明
       if (rep.raw.length === 0) {
         continue;
       }
       if (rep.raw === '\x01' || rep.raw === '$') {
         continue;
       }
-      // 真实业务帧到达：刷新最后业务帧时间戳（心跳/控制帧不刷新，见 SP-FIX-HALFDEAD-V3）
+      // 真实业务帧到达：刷新最后业务帧时间戳（心跳/控制帧不刷新）
       lastBizAt = Date.now();
       const txt: string = frameText(rep);
       if (txt.length === 0) {
@@ -1490,22 +1500,15 @@ export class LocalHdc {
       }
       frames++;
       rawBytes += rep.raw.length;
-      // 字符串拼接改数组，避免几百 KB 输出时 O(n²) 拷贝
       parts.push(txt);
-      if (endMark.length > 0) {
-        const probe: string = tail + parts[parts.length - 1];
-        if (probe.indexOf(endMark) >= 0) {
-          hitMark = true;
-          break;
-        }
-        tail = probe.length > 64 ? probe.substring(probe.length - 64) : probe;
+      const probe: string = tail + txt;
+      if (probe.indexOf(endMark) >= 0) {
+        hitMark = true;
+        break;
       }
+      tail = probe.length > 64 ? probe.substring(probe.length - 64) : probe;
     }
-    if (endMark.length > 0 && !hitMark && Date.now() >= end) {
-      // [SP-FIX-ZEROFRAME-CLOSE] 一帧业务数据都没收到就超时，说明会话很可能已经是尸体
-      // （只来心跳、不来业务帧）。旧实现一律 rethrow，exec() 的「超时才判死」分支
-      // 拿不到明确信号，重连不会发生 —— 上层看到的是「两轮全卡在同一条死连接上」。
-      // 这里主动 close，让 exec() 走「消息含已断开 → 重连」那条路。
+    if (!hitMark) {
       if (frames === 0) {
         lu('命令超时且 0 帧业务数据，判会话半死，主动断开');
         LocalHdc.close();
@@ -1514,19 +1517,30 @@ export class LocalHdc {
       throw new Error('命令执行超时');
     }
     let out: string = parts.join('');
-    const mu: number = endMark.length > 0 ? out.indexOf(endMark) : -1;
+    const mu: number = out.indexOf(endMark);
     if (mu >= 0) {
       out = out.substring(0, mu);
     }
     const tail30: string = out.length > 30 ? out.substring(out.length - 30) : out;
     lu('exec 结束，输出 ' + String(out.length) + '/' + String(rawBytes) + ' 字节，帧 ' +
-      String(frames) + (hitMark ? '，命中结束标记' : '') + ' 尾部[' + tail30 + ']');
+      String(frames) + '，丢弃异通道帧 ' + String(droppedFrames) +
+      (hitMark ? '，命中结束标记' : '') + ' 尾部[' + tail30 + ']');
     return out;
   }
 
   /** 串行执行：内部保证同一时刻只有一个会话在用，断链自动重连一次 */
   static async exec(ctx: common.Context, cmd: string, timeout: number,
                     endMark: string = ''): Promise<string> {
+    // [SP-LH-MARK-ALL] 所有走 LocalHdc 的命令都强制带结束标记，不再允许用空闲窗口
+    // 把「已收到的半截输出」当成功返回（issue #5 的裸命令路径）。
+    // Gateway.exec 已自行带了拆分写法的哨兵时（endMark 非空），沿用它的 mark/cmd；
+    // Gateway.health 等直接调 LocalHdc.exec 的裸命令在这里自动补哨兵。
+    let useCmd: string = cmd;
+    let mark: string = endMark;
+    if (mark.length === 0) {
+      mark = '@@SPEND' + Math.floor(Math.random() * 1000000000) + '@@';
+      useCmd = cmd + '\necho "@@SP""' + mark.substring(4) + '"';
+    }
     const release: () => void = await LocalHdc.acquireLock();
     const mySeq: number = LocalHdc.abortSeq;
     try {
@@ -1537,7 +1551,7 @@ export class LocalHdc {
         }
       }
       try {
-        return await LocalHdc.rawExec(cmd, timeout, endMark, mySeq);
+        return await LocalHdc.rawExec(useCmd, timeout, mark, mySeq);
       } catch (e) {
         if (mySeq !== LocalHdc.abortSeq) {
           throw new Error((e as Error).message);
@@ -1558,7 +1572,7 @@ export class LocalHdc {
           if (!okR) {
             throw new Error(LocalHdc.lastError);
           }
-          return await LocalHdc.rawExec(cmd, timeout, endMark, mySeq);
+          return await LocalHdc.rawExec(useCmd, timeout, mark, mySeq);
         }
         if (m.indexOf('超时') >= 0 && LocalHdc.isAlive()) {
           // 会话还标记为活：不贸然 close（避免误杀长命令并在 pushBase64 的 >> 追加下写出重复数据）。
@@ -1572,7 +1586,7 @@ export class LocalHdc {
         if (!ok2) {
           throw new Error(LocalHdc.lastError);
         }
-        return await LocalHdc.rawExec(cmd, timeout, endMark, mySeq);
+        return await LocalHdc.rawExec(useCmd, timeout, mark, mySeq);
       }
     } finally {
       release();
