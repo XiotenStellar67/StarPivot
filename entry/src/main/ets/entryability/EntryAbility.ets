@@ -3,6 +3,7 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { window } from '@kit.ArkUI';
 import { KeepAlive } from '../common/KeepAlive';
 import { Notifier, AuthStore } from 'starpivot_common';
+import { ShizukuCompat } from '../common/ShizukuCompat';
 
 export default class EntryAbility extends UIAbility {
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
@@ -30,6 +31,9 @@ export default class EntryAbility extends UIAbility {
     // [SP-FORM] 冷启动也要认卡片参数。用户常常是「应用被划掉 → 点卡片」，
     // 这条路走的是 onCreate，不是 onNewWant —— 只处理后者等于没修。
     this.takeCardWant(want);
+    // [SP-SHIZUKU-RELAY] 卓易通里的存根通过 starpivot://exec 请求宿主执行命令。
+    // 冷启动和热启动都要接；这里只把请求递给页面上的确认浮层，绝不直接执行。
+    ShizukuCompat.deliverWant(want);
   }
 
   /** 把卡片带来的 requestId 递给页面（冷启动与热启动共用） */
@@ -64,6 +68,7 @@ export default class EntryAbility extends UIAbility {
   onNewWant(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     try {
       this.takeCardWant(want);
+      ShizukuCompat.deliverWant(want);
     } catch (e) {
       // 参数异常不该影响 ability 正常切前台
     }
